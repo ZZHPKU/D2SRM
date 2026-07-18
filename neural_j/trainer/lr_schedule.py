@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 
-from neural_j.config.schema import LearningRateChange, TrainConfig
+from neural_j.trainer.config import LearningRateChange, TrainConfig
 
 
 def canonical_lr_schedule(train: TrainConfig) -> tuple[LearningRateChange, ...]:

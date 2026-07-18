@@ -1,17 +1,19 @@
 import pytest
 import torch
 
-from neural_j.config.batch_sizes import (
+from neural_j.sampler.config import (
     effective_train_batch_sizes,
     effective_val_batch_sizes,
     microbatch_sizes,
 )
-from neural_j.config.schema import ExperimentConfig
-from neural_j.config.validate import runtime_log_fields, validate_config
+from neural_j.trainer.config import SolverConfig
+from neural_j.trainer.experiment import validate_solver_config
+from neural_j.trainer.logging import runtime_log_fields
+from tests.config_factory import make_config
 
 
-def cpu_config() -> ExperimentConfig:
-    cfg = ExperimentConfig()
+def cpu_config() -> SolverConfig:
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     return cfg
 
@@ -23,8 +25,8 @@ def test_effective_batch_sizes_use_global_defaults_when_device_is_none():
     cfg.sampler.val_global_batch_size = 13
     cfg.sampler.val_device_batch_size = None
 
-    assert effective_train_batch_sizes(cfg) == (10, 10)
-    assert effective_val_batch_sizes(cfg) == (13, 13)
+    assert effective_train_batch_sizes(cfg.sampler) == (10, 10)
+    assert effective_val_batch_sizes(cfg.sampler) == (13, 13)
 
 
 def test_effective_batch_sizes_cap_requested_device_size_at_global_size():
@@ -34,8 +36,8 @@ def test_effective_batch_sizes_cap_requested_device_size_at_global_size():
     cfg.sampler.val_global_batch_size = 13
     cfg.sampler.val_device_batch_size = 4
 
-    assert effective_train_batch_sizes(cfg) == (10, 10)
-    assert effective_val_batch_sizes(cfg) == (13, 4)
+    assert effective_train_batch_sizes(cfg.sampler) == (10, 10)
+    assert effective_val_batch_sizes(cfg.sampler) == (13, 4)
 
 
 @pytest.mark.parametrize(
@@ -56,9 +58,9 @@ def test_effective_batch_sizes_reject_nonpositive_values(field, value, helper):
     setattr(cfg.sampler, field, value)
 
     with pytest.raises(ValueError, match="positive"):
-        helper(cfg)
+        helper(cfg.sampler)
     with pytest.raises(ValueError, match="positive"):
-        validate_config(cfg)
+        validate_solver_config(cfg)
 
 
 @pytest.mark.parametrize(

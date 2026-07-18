@@ -146,7 +146,7 @@ class _ValidatedPreparedRows:
         )
 
 
-class _BoundLegacyRows:
+class _BoundPointRows:
     def __init__(
         self,
         provider: HessianRowProvider,
@@ -199,7 +199,7 @@ def prepare_hessian_rows(
         row_for_points = getattr(provider, "row_for_points", None)
         if not callable(row_for_points):
             raise TypeError(f"{name} must define prepare_points or row_for_points")
-        prepared = _BoundLegacyRows(
+        prepared = _BoundPointRows(
             provider,
             point_layer_ids=point_layer_ids,
             t_points=t_points,
@@ -300,7 +300,7 @@ class _PreparedHardTerminalRows:
         t_points: Tensor,
         x_points: Tensor,
     ) -> None:
-        from neural_j.model.space_time import normalized_time_vector
+        from neural_j.utilities.time_input import broadcast_time_vector
 
         self.model = model
         self.d = int(model.d)
@@ -326,7 +326,9 @@ class _PreparedHardTerminalRows:
         ):
             raise ValueError("prepared terminal derivative metadata does not match points")
         self.terminal = prepared_terminal
-        self.tau = normalized_time_vector(t_points, x_points) / model.T
+        self.tau = (
+            broadcast_time_vector(t_points, x_points, detach=True) / model.T
+        )
         self.beta = 1.0 - self.tau
         self.network = _PreparedSpaceTimeRows(
             model=model,
@@ -539,9 +541,9 @@ class BatchedTimeLayerHessianRowProvider:
 
 
 class ExactHessianRowProvider:
-    def __init__(self, benchmark) -> None:
-        self.benchmark = benchmark
-        self.d = int(benchmark.d)
+    def __init__(self, oracle) -> None:
+        self.oracle = oracle
+        self.d = int(oracle.d)
 
     def prepare_points(
         self,
@@ -561,7 +563,7 @@ class ExactHessianRowProvider:
         )
 
         prepared_exact = prepare_exact_derivatives_if_supported(
-            self.benchmark,
+            self.oracle,
             t_points,
             x_points,
         )
@@ -573,17 +575,17 @@ class ExactHessianRowProvider:
                 like=x_points,
             )
 
-        row_api = getattr(self.benchmark, "exact_hessian_rows", None)
+        row_api = getattr(self.oracle, "exact_hessian_rows", None)
         if callable(row_api):
-            return _BoundExactLegacyRows(
-                benchmark=self.benchmark,
+            return _BoundOracleRows(
+                oracle=self.oracle,
                 t_points=t_points,
                 x_points=x_points,
                 point_count=point_count,
                 d=self.d,
             )
         raise TypeError(
-            "benchmark must define exact_hessian_rows for production full-Hessian validation"
+            "oracle must define exact_hessian_rows for production full-Hessian validation"
         )
 
     def row_for_points(
@@ -636,17 +638,17 @@ class _PreparedExactDerivativeRows:
         return rows[:, 0, :]
 
 
-class _BoundExactLegacyRows:
+class _BoundOracleRows:
     def __init__(
         self,
         *,
-        benchmark,
+        oracle,
         t_points: Tensor,
         x_points: Tensor,
         point_count: int,
         d: int,
     ) -> None:
-        self.benchmark = benchmark
+        self.oracle = oracle
         self.t_points = t_points
         self.x_points = x_points
         self.point_count = point_count
@@ -657,7 +659,7 @@ class _BoundExactLegacyRows:
         row_ids = torch.tensor(
             [row_id], device=self.x_points.device, dtype=torch.long
         )
-        rows = self.benchmark.exact_hessian_rows(
+        rows = self.oracle.exact_hessian_rows(
             self.t_points,
             self.x_points,
             row_ids,
@@ -822,9 +824,8 @@ def _upper_triangle_weighted_square_sum(values: Tensor) -> Tensor:
 def accumulate_full_hessian_for_batch(
     *,
     model,
-    pde=None,
-    oracle=None,
-    benchmark=None,
+    pde,
+    oracle,
     batch: BrownianBatch,
     accumulator: FullHessianAccumulator,
     cfg=None,
@@ -834,13 +835,6 @@ def accumulate_full_hessian_for_batch(
     """Accumulate full Frobenius statistics for one already sampled batch."""
     from neural_j.residual.terminal_mode import validate_terminal_model_contract
 
-    if pde is None:
-        pde = benchmark
-        if oracle is None:
-            oracle = benchmark
-    if pde is None or oracle is None:
-        raise TypeError("full-Hessian error accumulation requires a PDE and oracle")
-
     terminal_mode = (
         getattr(getattr(cfg, "loss", None), "terminal_mode", "exact_terminal")
         if cfg is not None
@@ -848,7 +842,7 @@ def accumulate_full_hessian_for_batch(
     )
     validate_terminal_model_contract(
         model=model,
-        benchmark=pde,
+        pde=pde,
         terminal_mode=terminal_mode,
     )
     if int(pde.d) != batch.d or int(oracle.d) != batch.d:
@@ -865,10 +859,8 @@ def accumulate_full_hessian_for_batch(
     )
     if hasattr(prediction, "model") and prediction.model is not model:
         raise ValueError("prediction Hessian provider is bound to a different model")
-    if hasattr(exact, "benchmark") and exact.benchmark is not oracle:
-        raise ValueError(
-            "exact Hessian provider is bound to a different benchmark/oracle"
-        )
+    if hasattr(exact, "oracle") and exact.oracle is not oracle:
+        raise ValueError("exact Hessian provider is bound to a different oracle")
     if int(prediction.d) != batch.d or int(exact.d) != batch.d:
         raise ValueError("Hessian row provider and BrownianBatch dimensions differ")
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from neural_j.problem.base import ParabolicPDE, SolutionOracle
+from neural_j.pde.base import ParabolicPDE, SolutionOracle
 from neural_j.evaluator.full_hessian import HessianRowProvider, prepare_hessian_rows
 from neural_j.model.batched_time_layers import BatchedTimeLayerModel
 from neural_j.model.space_time import SpaceTimeModel
@@ -18,23 +18,16 @@ from neural_j.sampler.batch import BrownianBatch
 def left_endpoint_error_tensors(
     *,
     model,
-    pde: ParabolicPDE | None = None,
-    oracle: SolutionOracle | None = None,
-    benchmark: ParabolicPDE | None = None,
+    pde: ParabolicPDE,
+    oracle: SolutionOracle,
     batch: BrownianBatch,
     block0: TimeBlockResidualResult,
     full_hessian_row_provider: HessianRowProvider | None = None,
     terminal_mode: str = "exact_terminal",
 ) -> dict[str, torch.Tensor]:
-    if pde is None:
-        pde = benchmark
-        if oracle is None:
-            oracle = benchmark
-    if pde is None or oracle is None:
-        raise TypeError("left-endpoint error metrics require a PDE and SolutionOracle")
     validate_terminal_model_contract(
         model=model,
-        benchmark=pde,
+        pde=pde,
         terminal_mode=terminal_mode,
     )
     if full_hessian_row_provider is not None:
@@ -148,7 +141,7 @@ def left_endpoint_error_tensors(
         full_error_sq = x0_points.new_zeros(())
         exact_rows_api = getattr(oracle, "exact_hessian_rows", None)
         if prepared_exact is None and not callable(exact_rows_api):
-            raise TypeError("full Gamma0_error requires benchmark.exact_hessian_rows")
+            raise TypeError("full Gamma0_error requires oracle.exact_hessian_rows")
         for row_id in range(batch.d):
             pred_row = prepared_prediction.row(row_id).detach()
             row_ids = torch.tensor(

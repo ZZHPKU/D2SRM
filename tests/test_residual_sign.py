@@ -2,7 +2,6 @@ import torch
 from torch import nn
 
 from neural_j.derivative_backend.func_backend import FuncDerivativeBackend
-from neural_j.driver.base import DriverRequirements
 from neural_j.model.space_time import SpaceTimeModel
 from neural_j.residual.time_block import residual_time_block
 from neural_j.sampler.batch import BrownianBatch
@@ -18,24 +17,20 @@ class QuadraticSpaceTime(SpaceTimeModel):
         return 0.5 * ((x @ self.matrix) * x).sum(dim=-1)
 
 
-class HeatCancelDriver:
-    def __init__(self, trace):
-        self.trace = float(trace)
-
-    def required_channels(self):
-        return DriverRequirements(need_diag=True, need_full_grad=False)
-
-    def __call__(self, t, x, y, derivatives, benchmark):
-        return x.new_full((x.shape[0],), -0.5 * self.trace)
-
-
-class DummyBenchmark:
+class HeatCancelPDE:
     d = 2
     T = 0.5
     x0 = torch.zeros(2, dtype=torch.float64)
 
+    def __init__(self, trace):
+        self.trace = float(trace)
+
+    def nonlinearity(self, t, x, y, derivatives):
+        del t, y, derivatives
+        return x.new_full((x.shape[0],), -0.5 * self.trace)
+
     def terminal(self, x):
-        raise AssertionError("network_terminal must not call benchmark.terminal")
+        raise AssertionError("network_terminal must not call pde.terminal")
 
     def source(self, t, x):
         return torch.zeros(x.shape[0], device=x.device, dtype=x.dtype)
@@ -64,9 +59,8 @@ def test_time_block_residual_sign_for_quadratic_heat_cancellation():
         i_end=1,
         batch=batch,
         model=model,
-        benchmark=DummyBenchmark(),
+        pde=HeatCancelPDE(torch.trace(matrix)),
         backend=FuncDerivativeBackend(),
-        driver=HeatCancelDriver(torch.trace(matrix)),
         terminal_mode="network_terminal",
         training=False,
     )

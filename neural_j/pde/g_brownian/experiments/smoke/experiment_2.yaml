@@ -1,0 +1,54 @@
+schema_version: 2
+defaults: configs/default.yaml
+experiment:
+  id: 2
+  name: hessian_coupling_smoke
+base_config:
+  pde:
+    problem_id: g_brownian
+    d: 4
+    T: 1.0
+    x0: 0.0
+    case_file: null
+    case_seed: 20260709
+    num_modes: 2
+    phase_min_abs_sin: 0.1
+    diagonal_abs_coefficient: 0.125
+  grid:
+    N: 4
+  sampler:
+    global_batch_size: 4
+    val_global_batch_size: 8
+    train_seed: 20260721
+    val_seed: 20260731
+  model:
+    mode: space_time
+    space_time_ansatz: hard_terminal
+    hidden_layers: 2
+    width: 8
+  train:
+    steps: 2
+  validation:
+    frequency: 0
+evaluation:
+  checkpoint_frequency: 1
+  test_global_batch_size: 8
+  test_seed: 20260801
+  union_grid_N: 4
+runs:
+  - id: alpha_inside
+    case_seed: 20260709
+    alpha: 0.125
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      pde:
+        diagonal_abs_coefficient: 0.125
+  - id: alpha_outside
+    case_seed: 20260709
+    alpha: 0.45
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      pde:
+        diagonal_abs_coefficient: 0.45

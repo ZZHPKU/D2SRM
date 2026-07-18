@@ -2,9 +2,10 @@ import pytest
 import torch
 from torch import nn
 
-from neural_j.benchmark.case_store import generate_g_brownian_case
-from neural_j.benchmark.g_brownian import G_BrownianBenchmark
-from neural_j.config.schema import ExperimentConfig
+from neural_j.pde.g_brownian.case import generate_g_brownian_case
+from neural_j.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
+from neural_j.trainer.config import SolverConfig
+from tests.config_factory import make_config
 from neural_j.evaluator.full_hessian import (
     BatchedTimeLayerHessianRowProvider,
     ExactHessianRowProvider,
@@ -126,18 +127,19 @@ def _brownian_batch(*, B: int, N: int, d: int) -> BrownianBatch:
 def test_g_brownian_exact_hessian_rows_match_full_materialization():
     d = 5
     case = generate_g_brownian_case(d=d, num_modes=3, seed=41, dtype=torch.float64)
-    benchmark = G_BrownianBenchmark(
+    benchmark = GBrownianPDE(
         d=d,
         T=1.0,
         x0=torch.zeros(d, dtype=torch.float64),
         case=case,
     )
+    oracle = GBrownianSolutionOracle(benchmark)
     x = torch.randn(7, d, dtype=torch.float64, generator=torch.Generator().manual_seed(42))
     t = torch.linspace(0.0, 0.8, x.shape[0], dtype=torch.float64)
     row_ids = torch.tensor([4, 0, 2], dtype=torch.long)
 
-    actual = benchmark.exact_hessian_rows(t, x, row_ids)
-    expected = benchmark.exact_hessian_u(t, x).index_select(1, row_ids)
+    actual = oracle.exact_hessian_rows(t, x, row_ids)
+    expected = oracle.exact_hessian_u(t, x).index_select(1, row_ids)
 
     assert actual.shape == (x.shape[0], row_ids.numel(), d)
     assert torch.allclose(actual, expected, atol=1e-12, rtol=1e-12)
@@ -145,19 +147,20 @@ def test_g_brownian_exact_hessian_rows_match_full_materialization():
 
 def test_g_brownian_exact_hessian_rows_reject_invalid_ids():
     d = 3
-    benchmark = G_BrownianBenchmark(
+    benchmark = GBrownianPDE(
         d=d,
         T=1.0,
         x0=torch.zeros(d, dtype=torch.float64),
         case=generate_g_brownian_case(d=d, seed=43, dtype=torch.float64),
     )
+    oracle = GBrownianSolutionOracle(benchmark)
     x = torch.zeros(2, d, dtype=torch.float64)
     with pytest.raises(ValueError, match="one-dimensional"):
-        benchmark.exact_hessian_rows(0.0, x, torch.zeros(1, 1, dtype=torch.long))
+        oracle.exact_hessian_rows(0.0, x, torch.zeros(1, 1, dtype=torch.long))
     with pytest.raises(TypeError, match="integer"):
-        benchmark.exact_hessian_rows(0.0, x, torch.tensor([0.0]))
+        oracle.exact_hessian_rows(0.0, x, torch.tensor([0.0]))
     with pytest.raises(ValueError, match=r"\[0, 2\]"):
-        benchmark.exact_hessian_rows(0.0, x, torch.tensor([3]))
+        oracle.exact_hessian_rows(0.0, x, torch.tensor([3]))
 
 
 def test_space_time_prediction_provider_returns_only_requested_row():
@@ -306,7 +309,8 @@ def test_batch_accumulator_matches_full_frobenius_without_full_materialization(d
 
     result = accumulate_full_hessian_for_batch(
         model=object(),
-        benchmark=benchmark,
+        pde=benchmark,
+        oracle=benchmark,
         batch=batch,
         accumulator=accumulator,
         prediction_provider=prediction,
@@ -362,7 +366,8 @@ def test_gamma0_accumulator_uses_the_first_time_major_batch_points():
     accumulator = FullHessianAccumulator()
     accumulate_full_hessian_for_batch(
         model=object(),
-        benchmark=benchmark,
+        pde=benchmark,
+        oracle=benchmark,
         batch=batch,
         accumulator=accumulator,
         prediction_provider=LayerDependentRows(),
@@ -386,7 +391,8 @@ def test_batch_accumulator_uses_time_major_points_and_counts_once_per_batch():
 
     accumulate_full_hessian_for_batch(
         model=object(),
-        benchmark=benchmark,
+        pde=benchmark,
+        oracle=benchmark,
         batch=batch,
         accumulator=accumulator,
         prediction_provider=prediction,
@@ -439,7 +445,7 @@ def test_exact_provider_rejects_dense_full_hessian_fallback():
     ],
 )
 def test_validation_kind_and_switch_gate_full_hessian(kind, enabled, expected):
-    cfg = ExperimentConfig()
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.runtime.dtype = "float64"
     cfg.pde.d = 2
@@ -458,10 +464,10 @@ def test_validation_kind_and_switch_gate_full_hessian(kind, enabled, expected):
     metrics = validate(
         cfg=cfg,
         model=components["model"],
-        benchmark=components["benchmark"],
+        pde=components["pde"],
+        oracle=components["oracle"],
         sampler=components["sampler"],
         backend=components["backend"],
-        driver=components["driver"],
         kind=kind,
     )
 

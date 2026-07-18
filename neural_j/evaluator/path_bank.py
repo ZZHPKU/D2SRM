@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from neural_j.problem.base import initial_state_tensor
+from neural_j.pde.base import initial_state_tensor
 from neural_j.sampler.batch import BrownianBatch
 
 

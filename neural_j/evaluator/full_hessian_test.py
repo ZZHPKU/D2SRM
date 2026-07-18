@@ -21,7 +21,7 @@ from neural_j.evaluator.path_bank import load_path_bank, sha256_file
 from neural_j.evaluator.validation import validate
 from neural_j.sampler.batch import BrownianBatch
 from neural_j.trainer.checkpoint import CHECKPOINT_SCHEMA_VERSION, load_checkpoint
-from neural_j.trainer.compatibility import portable_config_mapping
+from neural_j.trainer.resume import portable_config_mapping
 from neural_j.trainer.experiment import build_training_components
 from neural_j.trainer.rng import preserve_global_torch_rng
 
@@ -90,7 +90,8 @@ def _evaluate_batch(
             )
             if payload.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
                 raise ValueError(
-                    "full-Hessian test requires a schema-v3 checkpoint"
+                    "full-Hessian test requires a "
+                    f"schema-v{CHECKPOINT_SCHEMA_VERSION} checkpoint"
                 )
             if payload.get("resume_fidelity") != "exact":
                 raise ValueError("full-Hessian test requires an exact checkpoint")

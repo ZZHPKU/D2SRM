@@ -3,7 +3,8 @@ import math
 import pytest
 import torch
 
-from neural_j.config.schema import ExperimentConfig
+from neural_j.trainer.config import SolverConfig
+from tests.config_factory import make_config
 from neural_j.evaluator.validation import validate
 from neural_j.trainer.experiment import build_training_components
 from neural_j.trainer.loop import train_step
@@ -21,8 +22,8 @@ def gpu_config(
     initial_mode: str,
     terminal_mode: str,
     space_time_ansatz: str = "plain",
-) -> ExperimentConfig:
-    cfg = ExperimentConfig()
+) -> SolverConfig:
+    cfg = make_config()
     cfg.runtime.device = "cuda"
     cfg.runtime.dtype = "float32"
     cfg.derivative.backend = "func"
@@ -84,26 +85,25 @@ def test_cuda_batched_time_train_and_validation_smoke(
     train_metrics = train_step(
         cfg=cfg,
         model=components["model"],
-        benchmark=components["benchmark"],
+        pde=components["pde"],
         sampler=components["sampler"],
         backend=components["backend"],
-        driver=components["driver"],
         optimizer=components["optimizer"],
     )
     val_metrics = validate(
         cfg=cfg,
         model=components["model"],
-        benchmark=components["benchmark"],
+        pde=components["pde"],
+        oracle=components["oracle"],
         sampler=components["sampler"],
         backend=components["backend"],
-        driver=components["driver"],
         kind="periodic",
     )
 
     assert next(components["model"].parameters()).is_cuda
     assert next(components["model"].parameters()).dtype == torch.float32
-    assert components["benchmark"].x0.is_cuda
-    assert components["benchmark"].x0.dtype == torch.float32
+    assert components["pde"].x0.is_cuda
+    assert components["pde"].x0.dtype == torch.float32
     assert train_metrics["runtime/train_microbatches"] == 2
     assert train_metrics["runtime/train_step_seconds"] > 0.0
     assert train_metrics["runtime/derivative_backend_seconds"] > 0.0
@@ -140,10 +140,10 @@ def test_cuda_final_full_hessian_smoke(mode, space_time_ansatz):
     metrics = validate(
         cfg=cfg,
         model=components["model"],
-        benchmark=components["benchmark"],
+        pde=components["pde"],
+        oracle=components["oracle"],
         sampler=components["sampler"],
         backend=components["backend"],
-        driver=components["driver"],
         kind="final",
     )
 
@@ -176,19 +176,18 @@ def test_cuda_peak_memory_logging_can_be_disabled_end_to_end():
     train_metrics = train_step(
         cfg=cfg,
         model=components["model"],
-        benchmark=components["benchmark"],
+        pde=components["pde"],
         sampler=components["sampler"],
         backend=components["backend"],
-        driver=components["driver"],
         optimizer=components["optimizer"],
     )
     final_metrics = validate(
         cfg=cfg,
         model=components["model"],
-        benchmark=components["benchmark"],
+        pde=components["pde"],
+        oracle=components["oracle"],
         sampler=components["sampler"],
         backend=components["backend"],
-        driver=components["driver"],
         kind="final",
     )
 

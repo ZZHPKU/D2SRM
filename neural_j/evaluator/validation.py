@@ -5,8 +5,7 @@ from typing import Literal
 
 import torch
 
-from neural_j.config.batch_sizes import effective_val_batch_sizes, microbatch_sizes
-from neural_j.config.schema import ExperimentConfig
+from neural_j.trainer.config import SolverConfig
 from neural_j.derivative_backend.outputs import TimeBlockDerivativeBundle
 from neural_j.evaluator.full_hessian import (
     FullHessianAccumulator,
@@ -27,6 +26,7 @@ from neural_j.residual.time_block import (
     residual_time_ranges,
 )
 from neural_j.sampler.batch import BrownianBatch
+from neural_j.sampler.config import effective_val_batch_sizes, microbatch_sizes
 from neural_j.trainer.timing import (
     CudaPeakTracker,
     RegionProfiler,
@@ -38,29 +38,29 @@ ValidationKind = Literal["periodic", "final", "diagnostic"]
 _VALIDATION_KINDS = {"periodic", "final", "diagnostic"}
 
 
-def _exact_hessian_diag(benchmark, t, x):
-    exact_diag = getattr(benchmark, "exact_hessian_diag", None)
+def _exact_hessian_diag(oracle, t, x):
+    exact_diag = getattr(oracle, "exact_hessian_diag", None)
     if callable(exact_diag):
         return exact_diag(t, x).detach()
     return torch.diagonal(
-        benchmark.exact_hessian_u(t, x).detach(),
+        oracle.exact_hessian_u(t, x).detach(),
         dim1=-2,
         dim2=-1,
     )
 
 
-def _exact_reference_channels(benchmark, t, x):
+def _exact_reference_channels(oracle, t, x):
     point_count, d = x.shape
-    prepared = prepare_exact_derivatives_if_supported(benchmark, t, x)
+    prepared = prepare_exact_derivatives_if_supported(oracle, t, x)
     if prepared is not None:
         value = prepared.value()
         gradient = prepared.gradient()
         diagonal = prepared.hessian_diagonal()
         prefix = "prepared exact"
     else:
-        value = benchmark.exact_u(t, x)
-        gradient = benchmark.exact_grad_u(t, x)
-        diagonal = _exact_hessian_diag(benchmark, t, x)
+        value = oracle.exact_u(t, x)
+        gradient = oracle.exact_grad_u(t, x)
+        diagonal = _exact_hessian_diag(oracle, t, x)
         prefix = "exact"
     return (
         validate_prepared_output(
@@ -144,28 +144,20 @@ def _detached_block0(result: TimeBlockResidualResult) -> TimeBlockResidualResult
 
 def validate(
     *,
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     model,
-    pde=None,
+    pde,
     oracle=None,
-    benchmark=None,
     sampler,
     backend,
-    driver=None,
     kind: ValidationKind = "periodic",
     batch: BrownianBatch | None = None,
 ) -> dict[str, object]:
-    if pde is None:
-        pde = benchmark
-        if oracle is None:
-            oracle = benchmark
-    if pde is None:
-        raise TypeError("validate requires a ParabolicPDE")
     if kind not in _VALIDATION_KINDS:
         raise ValueError(f"unsupported validation kind: {kind}")
     validate_terminal_model_contract(
         model=model,
-        benchmark=pde,
+        pde=pde,
         terminal_mode=cfg.loss.terminal_mode,
     )
     include_full_hessian = (
@@ -174,7 +166,7 @@ def validate(
     )
     if include_full_hessian and oracle is None:
         raise ValueError("full-Hessian error validation requires a SolutionOracle")
-    val_global, val_device = effective_val_batch_sizes(cfg)
+    val_global, val_device = effective_val_batch_sizes(cfg.sampler)
     model_parameter = next(model.parameters(), None)
     if model_parameter is None:
         raise ValueError("validation model must expose at least one parameter")
@@ -251,7 +243,6 @@ def validate(
                             model=model,
                             pde=pde,
                             backend=backend,
-                            driver=driver,
                             terminal_mode=cfg.loss.terminal_mode,
                             training=False,
                             profiler=profiler,
@@ -312,7 +303,7 @@ def validate(
                 with profiler.region("terminal"):
                     term = terminal_loss(
                         model=model,
-                        benchmark=pde,
+                        pde=pde,
                         batch=sub,
                         terminal_mode=cfg.loss.terminal_mode,
                         lambda_E=cfg.loss.lambda_E,
@@ -360,8 +351,9 @@ def validate(
     with profiler.region("validation_finalize"):
         if rho_square_sum is None or count_points != val_global * cfg.grid.N:
             raise RuntimeError("validation did not accumulate the configured global path count")
-        process_loss = rho_square_sum / (val_global * cfg.h)
-        J_hat = cfg.h * rho_square_sum / val_global
+        h = sub.h
+        process_loss = rho_square_sum / (val_global * h)
+        J_hat = h * rho_square_sum / val_global
         eps2_count = rho_square_sum.new_tensor(1e-12).pow(2) * count_points
         metric_tensors = {
             "val/J_hat": J_hat,
@@ -433,7 +425,7 @@ def validate(
     memory = peak_tracker.memory_metrics()
     metrics.update(memory)
     if include_full_hessian:
-        schedule = symmetric_row_pair_schedule(cfg.pde.d)
+        schedule = symmetric_row_pair_schedule(pde.d)
         full_hessian_metrics = {
             "runtime/validation_full_hessian_seconds": times.get("full_hessian", 0.0),
             "runtime/validation_full_hessian_paths": val_global,

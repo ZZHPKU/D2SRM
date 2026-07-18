@@ -4,8 +4,8 @@ import torch
 from torch import Tensor, nn
 
 from neural_j.model.mlp import ScalarMLP, canonical_activation_name
-from neural_j.time_normalization import normalized_time_vector
-from neural_j.problem.base import problem_fingerprint
+from neural_j.pde.base import problem_fingerprint
+from neural_j.utilities.time_input import broadcast_time_vector
 
 
 class SpaceTimeModel(nn.Module):
@@ -31,7 +31,7 @@ class SpaceTimeModel(nn.Module):
             raise ValueError(
                 f"x must have shape [B, {self.d}], got {tuple(x.shape)}"
             )
-        t_vector = normalized_time_vector(t, x)
+        t_vector = broadcast_time_vector(t, x, detach=True)
         return self.net(torch.cat([t_vector[:, None], x], dim=-1))
 
     def value_at(self, t: Tensor | float, x: Tensor) -> Tensor:
@@ -122,7 +122,7 @@ class HardTerminalSpaceTimeModel(SpaceTimeModel):
             )
 
     def value_at(self, t: Tensor | float, x: Tensor) -> Tensor:
-        t_vector = normalized_time_vector(t, x)
+        t_vector = broadcast_time_vector(t, x, detach=True)
         tau = t_vector / self.T
         terminal = self.terminal_condition.terminal_value(x)
         network = self.network_value_at(t_vector, x)

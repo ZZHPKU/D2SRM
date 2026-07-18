@@ -6,16 +6,18 @@ import pytest
 import torch
 
 import neural_j.trainer.executor as executor_module
-from neural_j.benchmark.case_store import generate_g_brownian_case, save_case
-from neural_j.config.schema import ExperimentConfig, LearningRateChange
+from neural_j.pde.g_brownian.case import generate_g_brownian_case, save_case
+from neural_j.trainer.config import SolverConfig
+from neural_j.trainer.config import LearningRateChange
+from tests.config_factory import make_config
 from neural_j.evaluator.checkpoint_selection import select_checkpoint_by_validation_loss
 from neural_j.trainer.executor import execute_training_run
 from neural_j.trainer.history import read_history
 from neural_j.trainer.run_spec import RunSpec
 
 
-def _config() -> ExperimentConfig:
-    cfg = ExperimentConfig()
+def _config() -> SolverConfig:
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.runtime.dtype = "float32"
     cfg.runtime.log_peak_memory = False

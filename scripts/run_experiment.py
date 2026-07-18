@@ -21,13 +21,12 @@ if str(REPO_ROOT) not in sys.path:
 import torch
 import yaml
 
-from neural_j.benchmark.case_store import (
+from neural_j.pde.g_brownian.case import (
     generate_g_brownian_case,
     load_case,
     save_case,
 )
-from neural_j.config.load import experiment_config_from_mapping
-from neural_j.config.schema import ExperimentConfig
+from neural_j.trainer.config import SolverConfig, solver_config_from_mapping
 from neural_j.evaluator.checkpoint_selection import (
     select_checkpoint_by_validation_loss,
 )
@@ -41,12 +40,12 @@ from neural_j.evaluator.held_out_test import (
 )
 from neural_j.evaluator.path_bank import generate_union_grid_path_banks, sha256_file
 from neural_j.trainer.executor import execute_training_run
-from neural_j.trainer.compatibility import portable_config_mapping
+from neural_j.trainer.resume import portable_config_mapping
 from neural_j.trainer.run_spec import RunSpec, run_spec_from_mapping
 
 
-SUITE_SCHEMA_VERSION = 1
-MANIFEST_SCHEMA_VERSION = 1
+SUITE_SCHEMA_VERSION = 2
+MANIFEST_SCHEMA_VERSION = 2
 _WORKLOAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 
 
@@ -55,6 +54,20 @@ def _load_yaml(path: Path) -> dict[str, object]:
     if not isinstance(raw, Mapping):
         raise TypeError(f"YAML root must be a mapping: {path}")
     return copy.deepcopy(dict(raw))
+
+
+def _merge_config_mappings(
+    base: Mapping[str, object],
+    override: Mapping[str, object],
+) -> dict[str, object]:
+    result = copy.deepcopy(dict(base))
+    for key, value in override.items():
+        current = result.get(key)
+        if isinstance(current, Mapping) and isinstance(value, Mapping):
+            result[key] = _merge_config_mappings(current, value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
 
 
 def _write_json(path: Path, value: object) -> None:
@@ -73,17 +86,6 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _deep_merge(base: Mapping[str, object], override: Mapping[str, object]) -> dict[str, object]:
-    result = copy.deepcopy(dict(base))
-    for key, value in override.items():
-        current = result.get(key)
-        if isinstance(current, Mapping) and isinstance(value, Mapping):
-            result[key] = _deep_merge(current, value)
-        else:
-            result[key] = copy.deepcopy(value)
-    return result
-
-
 def _relative_metadata(metadata: Mapping[str, object], *, root: Path) -> dict[str, object]:
     result = copy.deepcopy(dict(metadata))
     result["path"] = str(Path(str(result["path"])).resolve().relative_to(root))
@@ -91,7 +93,14 @@ def _relative_metadata(metadata: Mapping[str, object], *, root: Path) -> dict[st
 
 
 def _validate_suite_spec(spec: Mapping[str, object], *, path: Path) -> None:
-    expected = {"schema_version", "experiment", "base_config", "evaluation", "runs"}
+    expected = {
+        "schema_version",
+        "defaults",
+        "experiment",
+        "base_config",
+        "evaluation",
+        "runs",
+    }
     if set(spec) != expected:
         raise ValueError(
             f"{path}: suite keys differ; missing={sorted(expected - set(spec))}, "
@@ -99,6 +108,15 @@ def _validate_suite_spec(spec: Mapping[str, object], *, path: Path) -> None:
         )
     if spec["schema_version"] != SUITE_SCHEMA_VERSION:
         raise ValueError(f"{path}: unsupported suite schema_version")
+    defaults = spec["defaults"]
+    if (
+        not isinstance(defaults, str)
+        or not defaults
+        or Path(defaults).is_absolute()
+    ):
+        raise ValueError(f"{path}: defaults must be a non-empty repository-relative path")
+    if not isinstance(spec["base_config"], Mapping):
+        raise TypeError(f"{path}: base_config must be a mapping")
     experiment = spec["experiment"]
     evaluation = spec["evaluation"]
     runs = spec["runs"]
@@ -187,8 +205,8 @@ def _resolved_run_config(
     *,
     case_path: str,
 ) -> dict[str, object]:
-    config = _deep_merge(base, run["overrides"])
-    config = _deep_merge(
+    config = _merge_config_mappings(base, run["overrides"])
+    config = _merge_config_mappings(
         config,
         {
             "pde": {
@@ -200,7 +218,7 @@ def _resolved_run_config(
             "sampler": {"val_seed": int(run["validation_seed"])},
         },
     )
-    experiment_config_from_mapping(config)
+    solver_config_from_mapping(config)
     return config
 
 
@@ -209,6 +227,11 @@ def prepare_suite(config_path: Path, output_dir: Path) -> Path:
     output = output_dir.expanduser().resolve()
     spec = _load_yaml(source)
     _validate_suite_spec(spec, path=source)
+    defaults_source = (REPO_ROOT / str(spec["defaults"])).resolve()
+    if REPO_ROOT != defaults_source and REPO_ROOT not in defaults_source.parents:
+        raise ValueError(f"suite defaults path escapes the repository: {defaults_source}")
+    defaults = _load_yaml(defaults_source)
+    base_config = _merge_config_mappings(defaults, spec["base_config"])
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f"suite output must be absent or empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
@@ -221,11 +244,11 @@ def prepare_suite(config_path: Path, output_dir: Path) -> Path:
         if "alpha" in run:
             if "case_file" in run:
                 raise ValueError("run.alpha is only valid with case_seed")
-            run["overrides"] = _deep_merge(
+            run["overrides"] = _merge_config_mappings(
                 run["overrides"],
                 {"pde": {"diagonal_abs_coefficient": float(run["alpha"])}},
             )
-        provisional = _deep_merge(spec["base_config"], run["overrides"])
+        provisional = _merge_config_mappings(base_config, run["overrides"])
         case, fingerprint = _materialize_case(
             run=run,
             config=provisional,
@@ -234,7 +257,7 @@ def prepare_suite(config_path: Path, output_dir: Path) -> Path:
         )
         relative_case = str(case.relative_to(output))
         config = _resolved_run_config(
-            spec["base_config"], run, case_path=relative_case
+            base_config, run, case_path=relative_case
         )
         entries.append(
             {
@@ -298,6 +321,8 @@ def prepare_suite(config_path: Path, output_dir: Path) -> Path:
         "experiment": spec["experiment"],
         "source_config": source.name,
         "source_config_sha256": _sha256(source),
+        "defaults_config": str(defaults_source.relative_to(REPO_ROOT)),
+        "defaults_config_sha256": _sha256(defaults_source),
         "evaluation": evaluation,
         "path_banks": path_banks,
         "workloads": entries,
@@ -343,7 +368,7 @@ def workload_config(
     mapping["pde"]["case_file"] = str(case_path)
     mapping["sampler"]["device_batch_size"] = device_batch_size
     mapping["sampler"]["val_device_batch_size"] = validation_device_batch_size
-    return experiment_config_from_mapping(mapping)
+    return solver_config_from_mapping(mapping)
 
 
 def _positive_batch(value: int, *, name: str) -> int:
@@ -399,7 +424,7 @@ def _require_finite_metrics(
 def _validate_run_identity(
     run_dir: Path,
     *,
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     workload: Mapping[str, object],
     checkpoint_frequency: int,
     require_complete: bool,
@@ -443,7 +468,7 @@ def _validate_selection_artifact(
     selection_file: Path,
     *,
     run_dir: Path,
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     expected_validation_bank: Mapping[str, object],
 ) -> dict[str, object]:
     selection, _ = _selected_checkpoint(selection_file, run_dir=run_dir)
@@ -546,7 +571,7 @@ def _validated_test_artifact(
 def _validate_completed_workload(
     directory: Path,
     *,
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     workload: Mapping[str, object],
     checkpoint_frequency: int,
     expected_validation_bank: Mapping[str, object],

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import torch
 
-from neural_j.config.batch_sizes import effective_train_batch_sizes, microbatch_sizes
-from neural_j.config.schema import ExperimentConfig
+from neural_j.trainer.config import SolverConfig
 from neural_j.residual.terminal_mode import terminal_loss
 from neural_j.residual.time_block import residual_time_block, residual_time_ranges
 from neural_j.sampler.batch import BrownianBatch
+from neural_j.sampler.config import effective_train_batch_sizes, microbatch_sizes
 from neural_j.trainer.timing import (
     RegionProfiler,
     cuda_memory_metrics,
@@ -35,21 +35,15 @@ def _fixed_batch_microbatches(
 
 def train_step(
     *,
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     model,
-    pde=None,
-    benchmark=None,
+    pde,
     sampler,
     backend,
-    driver=None,
     optimizer,
     batch: BrownianBatch | None = None,
 ) -> dict[str, float | int | str]:
-    if pde is None:
-        pde = benchmark
-    if pde is None:
-        raise TypeError("train_step requires a ParabolicPDE")
-    train_global, train_device = effective_train_batch_sizes(cfg)
+    train_global, train_device = effective_train_batch_sizes(cfg.sampler)
     fixed_microbatches = (
         _fixed_batch_microbatches(
             batch,
@@ -93,7 +87,6 @@ def train_step(
                         model=model,
                         pde=pde,
                         backend=backend,
-                        driver=driver,
                         terminal_mode=cfg.loss.terminal_mode,
                         training=True,
                         profiler=profiler,
@@ -108,7 +101,7 @@ def train_step(
             with profiler.region("terminal"):
                 term = terminal_loss(
                     model=model,
-                    benchmark=pde,
+                    pde=pde,
                     batch=sub,
                     terminal_mode=cfg.loss.terminal_mode,
                     lambda_E=cfg.loss.lambda_E,
@@ -129,8 +122,9 @@ def train_step(
         optimizer.step()
 
     times = profiler.finalize()
-    process_loss = rho_square_sum / (train_global * cfg.h)
-    J_hat = cfg.h * rho_square_sum / train_global
+    h = sub.h
+    process_loss = rho_square_sum / (train_global * h)
+    J_hat = h * rho_square_sum / train_global
     total_loss = process_loss + terminal_weighted_loss
     step_seconds = times.get("train_step", 0.0)
     path_time_points = train_global * cfg.grid.N

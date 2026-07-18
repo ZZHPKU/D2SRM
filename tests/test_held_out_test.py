@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 import torch
 
-from neural_j.config.schema import ExperimentConfig
+from neural_j.trainer.config import SolverConfig
+from tests.config_factory import make_config
 from neural_j.evaluator.checkpoint_selection import (
     select_checkpoint_by_validation_loss,
 )
@@ -19,7 +20,7 @@ from neural_j.trainer.run_spec import RunSpec
 
 
 def test_held_out_test_evaluates_only_selected_checkpoint_on_frozen_bank(tmp_path):
-    cfg = ExperimentConfig()
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.runtime.dtype = "float32"
     cfg.runtime.log_peak_memory = False

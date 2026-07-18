@@ -6,21 +6,32 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from neural_j.config.schema import ExperimentConfig
+from neural_j.trainer.config import SolverConfig
+from tests.config_factory import make_config
+from neural_j.pde import DerivativeRequirements
+from neural_j.trainer import executor as executor_module
 from neural_j.trainer import experiment as experiment_module
 
 
 def _install_isolated_training(monkeypatch):
     model = SimpleNamespace()
+    pde = SimpleNamespace(
+        problem_id="g_brownian",
+        problem_fingerprint="validation-schedule-test",
+        d=100,
+        T=1.0,
+        x0=torch.zeros(100),
+        derivative_requirements=DerivativeRequirements(),
+    )
     calls: dict[str, list] = {"train": [], "validation_kinds": []}
     components = {
         "device": torch.device("cpu"),
         "dtype": torch.float64,
-        "benchmark": object(),
+        "pde": pde,
+        "oracle": None,
         "sampler": object(),
         "model": model,
         "backend": object(),
-        "driver": object(),
         "optimizer": SimpleNamespace(param_groups=[{"lr": 1e-3}]),
     }
 
@@ -74,7 +85,11 @@ def _install_isolated_training(monkeypatch):
         "build_training_components",
         lambda cfg: components,
     )
-    monkeypatch.setattr(experiment_module, "runtime_log_fields", lambda cfg, device: {})
+    monkeypatch.setattr(
+        executor_module,
+        "runtime_log_fields",
+        lambda cfg, device, **kwargs: {},
+    )
     monkeypatch.setattr(experiment_module, "train_step", fake_train_step)
     monkeypatch.setattr(experiment_module, "validate", fake_validate)
     return model, calls
@@ -97,7 +112,7 @@ def test_validation_schedule_always_runs_one_distinct_final(
     expected_kinds,
 ):
     model, calls = _install_isolated_training(monkeypatch)
-    cfg = ExperimentConfig()
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.train.steps = steps
     cfg.validation.frequency = frequency
@@ -139,7 +154,7 @@ def test_final_metrics_merge_last_train_and_final_results_for_outputs(
         checkpoint_call.update(kwargs)
 
     monkeypatch.setattr(experiment_module, "save_checkpoint", fake_save_checkpoint)
-    cfg = ExperimentConfig()
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.train.steps = 2
     cfg.validation.frequency = 0
@@ -181,7 +196,7 @@ def test_final_metrics_naturally_omit_memory_scopes_when_logging_is_disabled(
     monkeypatch,
 ):
     model, _ = _install_isolated_training(monkeypatch)
-    cfg = ExperimentConfig()
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.runtime.log_peak_memory = False
     cfg.train.steps = 1
@@ -210,7 +225,7 @@ def test_run_training_rejects_nonempty_output_before_component_construction(
     )
 
     with pytest.raises(ValueError, match="output_dir must be empty"):
-        experiment_module.run_training(ExperimentConfig(), output_dir=tmp_path)
+        experiment_module.run_training(make_config(), output_dir=tmp_path)
 
     assert marker.read_bytes() == b"existing-checkpoint"
     assert list(tmp_path.iterdir()) == [marker]

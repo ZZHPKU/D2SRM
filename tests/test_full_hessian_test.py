@@ -7,7 +7,8 @@ import pytest
 import torch
 
 import neural_j.evaluator.full_hessian_test as full_hessian_test_module
-from neural_j.config.schema import ExperimentConfig
+from neural_j.trainer.config import SolverConfig
+from tests.config_factory import make_config
 from neural_j.evaluator.checkpoint_selection import (
     select_checkpoint_by_validation_loss,
 )
@@ -65,7 +66,7 @@ def test_full_hessian_evaluator_rejects_output_inside_run(tmp_path, relative_out
 def test_full_hessian_evaluator_uses_explicit_batch_and_records_input_hashes(
     tmp_path,
 ) -> None:
-    cfg = ExperimentConfig()
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.runtime.dtype = "float32"
     cfg.runtime.log_peak_memory = False

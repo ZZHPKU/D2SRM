@@ -1,17 +1,16 @@
 """Neural J_h residual training package."""
 
-from neural_j.config.schema import ExperimentConfig
-from neural_j.config.validate import resolve_device, resolve_dtype, validate_config
-from neural_j.problem import (
+from neural_j.trainer.config import SolverConfig, resolve_device, resolve_dtype
+from neural_j.trainer.experiment import run_training, validate_solver_config
+from neural_j.pde import (
     DerivativeRequirements,
     HessianChannel,
     ParabolicPDE,
     SolutionOracle,
 )
-from neural_j.trainer.experiment import run_training
 
 __all__ = [
-    "ExperimentConfig",
+    "SolverConfig",
     "DerivativeRequirements",
     "HessianChannel",
     "ParabolicPDE",
@@ -19,5 +18,5 @@ __all__ = [
     "resolve_device",
     "resolve_dtype",
     "run_training",
-    "validate_config",
+    "validate_solver_config",
 ]

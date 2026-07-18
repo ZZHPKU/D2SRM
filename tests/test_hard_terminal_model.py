@@ -5,16 +5,18 @@ import copy
 import pytest
 import torch
 
-from neural_j.benchmark.case_store import generate_g_brownian_case
-from neural_j.benchmark.g_brownian import G_BrownianBenchmark
-from neural_j.config.registry import build_benchmark, build_model
-from neural_j.config.schema import ExperimentConfig
+from neural_j.pde.g_brownian.case import generate_g_brownian_case
+from neural_j.pde.g_brownian import GBrownianPDE
+from neural_j.trainer.config import SolverConfig
+from neural_j.model.config import build_model
+from neural_j.pde.config import build_pde
+from tests.config_factory import make_config
 from neural_j.model.mlp import canonical_activation_name
 from neural_j.model.space_time import (
     HardTerminalSpaceTimeModel,
     SpaceTimeModel,
-    normalized_time_vector,
 )
+from neural_j.utilities.time_input import broadcast_time_vector
 
 
 def make_benchmark(
@@ -22,14 +24,14 @@ def make_benchmark(
     d: int = 3,
     T: float = 1.5,
     dtype: torch.dtype = torch.float64,
-) -> G_BrownianBenchmark:
+) -> GBrownianPDE:
     case = generate_g_brownian_case(
         d=d,
         num_modes=2,
         seed=117,
         dtype=dtype,
     )
-    return G_BrownianBenchmark(
+    return GBrownianPDE(
         d=d,
         T=T,
         x0=torch.zeros(d, dtype=dtype),
@@ -38,7 +40,7 @@ def make_benchmark(
 
 
 def make_hard_model(
-    benchmark: G_BrownianBenchmark,
+    benchmark: GBrownianPDE,
     *,
     hidden_layers: int = 1,
     width: int = 4,
@@ -143,11 +145,11 @@ def test_hard_model_time_broadcasting_always_returns_batch_vector(time_value):
     torch.testing.assert_close(actual, expected)
 
 
-def test_time_normalization_detaches_time_and_rejects_invalid_shapes():
+def test_time_input_broadcasting_detaches_time_and_rejects_invalid_shapes():
     x = torch.zeros(4, 3, dtype=torch.float64)
     t = torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=torch.float64, requires_grad=True)
 
-    normalized = normalized_time_vector(t, x)
+    normalized = broadcast_time_vector(t, x, detach=True)
 
     assert normalized.shape == (4,)
     assert not normalized.requires_grad
@@ -158,7 +160,7 @@ def test_time_normalization_detaches_time_and_rejects_invalid_shapes():
         torch.zeros(4, 2, dtype=torch.float64),
     ):
         with pytest.raises(ValueError, match="Cannot broadcast"):
-            normalized_time_vector(invalid, x)
+            broadcast_time_vector(invalid, x, detach=True)
 
 
 def test_hard_model_matches_network_at_zero_and_terminal_at_T():
@@ -267,7 +269,7 @@ def test_hard_provider_rejects_in_place_case_buffer_mutation():
 
 
 def test_registry_hard_model_uses_plain_cpu_initialization_before_binding_provider():
-    cfg = ExperimentConfig()
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.runtime.dtype = "float64"
     cfg.pde.d = 3
@@ -276,13 +278,21 @@ def test_registry_hard_model_uses_plain_cpu_initialization_before_binding_provid
     cfg.model.hidden_layers = 2
     cfg.model.width = 5
     cfg.model.space_time_ansatz = "hard_terminal"
-    benchmark = build_benchmark(cfg, torch.device("cpu"), torch.float64)
+    benchmark = build_pde(
+        cfg.pde,
+        device=torch.device("cpu"),
+        dtype=torch.float64,
+    )
 
     torch.manual_seed(991)
-    hard = build_model(cfg, benchmark=benchmark)
+    hard = build_model(cfg.model, pde=benchmark, grid_steps=cfg.grid.N)
     cfg.model.space_time_ansatz = "plain"
     torch.manual_seed(991)
-    plain = build_model(cfg, benchmark=benchmark).to(dtype=torch.float64)
+    plain = build_model(
+        cfg.model,
+        pde=benchmark,
+        grid_steps=cfg.grid.N,
+    ).to(dtype=torch.float64)
 
     assert isinstance(hard, HardTerminalSpaceTimeModel)
     assert hard.case_fingerprint == benchmark.case_fingerprint
@@ -295,13 +305,17 @@ def test_registry_hard_model_uses_plain_cpu_initialization_before_binding_provid
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 def test_registry_hard_model_binds_cuda_float32_provider_after_cpu_initialization():
-    cfg = ExperimentConfig()
+    cfg = make_config()
     cfg.pde.d = 2
     cfg.model.mode = "space_time"
     cfg.model.space_time_ansatz = "hard_terminal"
-    benchmark = build_benchmark(cfg, torch.device("cuda"), torch.float32)
+    benchmark = build_pde(
+        cfg.pde,
+        device=torch.device("cuda"),
+        dtype=torch.float32,
+    )
 
-    model = build_model(cfg, benchmark=benchmark)
+    model = build_model(cfg.model, pde=benchmark, grid_steps=cfg.grid.N)
 
     assert next(model.parameters()).device.type == "cuda"
     assert next(model.parameters()).dtype == torch.float32

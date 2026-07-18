@@ -1,0 +1,43 @@
+grid:
+  N: 100
+sampler:
+  global_batch_size: 64
+  device_batch_size: null
+  val_global_batch_size: 1024
+  val_device_batch_size: null
+  train_seed: 20260709
+  val_seed: 20260710
+model:
+  mode: time_layers
+  space_time_ansatz: plain
+  time_layer_layout: batched
+  initial_layer_mode: fixed_jet
+  hidden_layers: 3
+  width: 64
+  activation: centered_softplus
+  use_batch_mixing_layers: false
+derivative:
+  backend: func
+  coordinate_chunk: null
+  time_block_size: null
+loss:
+  terminal_mode: exact_terminal
+  lambda_E: 0.0
+  lambda_G: 0.0
+train:
+  optimizer: adam
+  lr: 0.001
+  lr_schedule: []
+  steps: 500
+  grad_clip: null
+validation:
+  frequency: 100
+  include_full_hessian_final: false
+runtime:
+  device: cuda
+  dtype: float32
+  amp: false
+  log_peak_memory: true
+unsafe:
+  allow_elu: false
+  allow_relu: false

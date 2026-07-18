@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from neural_j.config.schema import TrainConfig
+from neural_j.trainer.config import TrainConfig
 
 
 def build_optimizer(model, cfg: TrainConfig):

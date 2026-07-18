@@ -5,8 +5,10 @@ import math
 import pytest
 import torch
 
-from neural_j.config.schema import ExperimentConfig, LearningRateChange
-from neural_j.config.validate import validate_config
+from neural_j.trainer.config import SolverConfig
+from neural_j.trainer.experiment import validate_solver_config
+from neural_j.trainer.config import LearningRateChange
+from tests.config_factory import make_config
 from neural_j.trainer.lr_schedule import (
     canonical_lr_schedule,
     lr_for_step,
@@ -15,8 +17,8 @@ from neural_j.trainer.lr_schedule import (
 )
 
 
-def _config() -> ExperimentConfig:
-    cfg = ExperimentConfig()
+def _config() -> SolverConfig:
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.train.steps = 3000
     cfg.train.lr_schedule = [
@@ -28,7 +30,7 @@ def _config() -> ExperimentConfig:
 
 def test_piecewise_lr_boundaries_and_canonical_first_segment():
     cfg = _config()
-    validate_config(cfg)
+    validate_solver_config(cfg)
 
     assert [(value.start_step, value.lr) for value in canonical_lr_schedule(cfg.train)] == [
         (1, 1e-3),
@@ -62,7 +64,7 @@ def test_invalid_lr_schedules_are_rejected(schedule, match):
     cfg.train.lr_schedule = schedule
 
     with pytest.raises(ValueError, match=match):
-        validate_config(cfg)
+        validate_solver_config(cfg)
 
 
 @pytest.mark.parametrize("learning_rate", [0.0, -1.0, math.nan, math.inf])
@@ -71,7 +73,7 @@ def test_base_lr_must_be_finite_and_positive(learning_rate):
     cfg.train.lr = learning_rate
 
     with pytest.raises(ValueError, match="train.lr"):
-        validate_config(cfg)
+        validate_solver_config(cfg)
 
 
 def test_optimizer_lr_is_set_from_global_step_without_scheduler_state():

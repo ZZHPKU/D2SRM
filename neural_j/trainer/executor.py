@@ -11,23 +11,21 @@ from pathlib import Path
 
 import torch
 
-from neural_j.benchmark.case_store import save_case
-from neural_j.config.load import experiment_config_from_mapping
-from neural_j.config.schema import ExperimentConfig
-from neural_j.config.validate import runtime_log_fields, validate_config
+from neural_j.pde.config import save_pde_case
 from neural_j.trainer.checkpoint import (
     CHECKPOINT_SCHEMA_VERSION,
     load_checkpoint,
     load_checkpoint_payload,
 )
-from neural_j.trainer.compatibility import assert_resume_compatible
+from neural_j.trainer.resume import assert_resume_compatible
 from neural_j.trainer.history import (
     HistoryWriter,
     read_history,
     validate_history_prefix,
     write_history,
 )
-from neural_j.trainer.logging import ListLogger, MetricLogger
+from neural_j.trainer.config import SolverConfig, solver_config_from_mapping
+from neural_j.trainer.logging import ListLogger, MetricLogger, runtime_log_fields
 from neural_j.trainer.lr_schedule import (
     canonical_lr_schedule,
     lr_for_step,
@@ -36,7 +34,7 @@ from neural_j.trainer.lr_schedule import (
 from neural_j.trainer.rng import restore_training_rng_state
 from neural_j.trainer.run_spec import RunSpec, run_spec_from_mapping, validate_run_spec
 from neural_j.trainer import experiment as experiment_module
-from neural_j.problem.base import problem_fingerprint
+from neural_j.pde.base import problem_fingerprint
 
 
 FULL_HESSIAN_FINAL_FIELDS = (
@@ -140,7 +138,7 @@ def _checkpoint_prefix_records(
 
 
 def _prepare_output(
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     spec: RunSpec,
     *,
     parent_payload: Mapping[str, object] | None,
@@ -186,11 +184,10 @@ def _prepare_output(
     return output_dir, writer
 
 
-def _persist_case(output_dir: Path | None, benchmark) -> None:
-    if output_dir is None or not hasattr(benchmark, "case"):
+def _persist_case(output_dir: Path | None, pde) -> None:
+    if output_dir is None:
         return
-    case = getattr(benchmark, "canonical_case", benchmark.case)
-    save_case(case, output_dir / "case.json")
+    save_pde_case(pde, output_dir / "case.json")
 
 
 def _persist_problem_identity(output_dir: Path | None, pde) -> None:
@@ -235,7 +232,7 @@ def _log_event(
 
 
 def _checkpoint_reasons(
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     spec: RunSpec,
     *,
     step: int,
@@ -255,7 +252,7 @@ def _save_execution_checkpoint(
     *,
     output_dir: Path,
     writer: HistoryWriter,
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     spec: RunSpec,
     components: Mapping[str, object],
     step: int,
@@ -304,7 +301,7 @@ def _save_execution_checkpoint(
 
 
 def execute_training_run(
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     spec: RunSpec,
     *,
     logger: MetricLogger | None = None,
@@ -316,11 +313,11 @@ def execute_training_run(
         requested_output = Path(spec.output_dir).expanduser()
         if requested_output.exists() and any(requested_output.iterdir()):
             raise ValueError("output_dir must be empty for fresh runs")
-    validate_config(cfg, pde=pde) if pde is not None else validate_config(cfg)
+    experiment_module.validate_solver_config(cfg, pde=pde)
     logger = logger or ListLogger()
     parent_payload: dict[str, object] | None = None
     parent_checkpoint: Path | None = None
-    saved_cfg: ExperimentConfig | None = None
+    saved_cfg: SolverConfig | None = None
     saved_spec: RunSpec | None = None
     completed_step = 0
 
@@ -331,10 +328,12 @@ def execute_training_run(
             map_location="cpu",
         )
         if parent_payload.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
-            raise ValueError("resume requires a schema-v3 checkpoint")
+            raise ValueError(
+                f"resume requires a schema-v{CHECKPOINT_SCHEMA_VERSION} checkpoint"
+            )
         if parent_payload.get("resume_fidelity") != "exact":
             raise ValueError("resume requires resume_fidelity='exact'")
-        saved_cfg = experiment_config_from_mapping(parent_payload["cfg"])
+        saved_cfg = solver_config_from_mapping(parent_payload["cfg"])
         saved_spec = run_spec_from_mapping(parent_payload["run_spec"])
         completed_step = int(parent_payload["completed_step"])
         assert_resume_compatible(
@@ -359,8 +358,8 @@ def execute_training_run(
         component_kwargs["oracle"] = oracle
     components = experiment_module.build_training_components(cfg, **component_kwargs)
     components["logger"] = logger
-    runtime_pde = components.get("pde", components.get("benchmark"))
-    runtime_oracle = components.get("oracle", runtime_pde)
+    runtime_pde = components["pde"]
+    runtime_oracle = components["oracle"]
     _persist_case(output_dir, runtime_pde)
     _persist_problem_identity(output_dir, runtime_pde)
 
@@ -389,14 +388,11 @@ def execute_training_run(
             },
         )
     else:
-        if "pde" in components:
-            base_metrics = runtime_log_fields(
-                cfg,
-                components["device"],
-                pde=runtime_pde,
-            )
-        else:
-            base_metrics = runtime_log_fields(cfg, components["device"])
+        base_metrics = runtime_log_fields(
+            cfg,
+            components["device"],
+            pde=runtime_pde,
+        )
         if hasattr(runtime_pde, "case"):
             base_metrics.update(runtime_pde.case.to_log_dict())
         base_metrics["runtime/model_init_seed"] = spec.model_init_seed

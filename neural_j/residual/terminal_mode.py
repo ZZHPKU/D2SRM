@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from neural_j.problem.base import ParabolicPDE, problem_fingerprint
+from neural_j.pde.base import ParabolicPDE, problem_fingerprint
 from neural_j.derivative_backend.autograd_utils import make_local_leaf, safe_grad
 from neural_j.model.space_time import SpaceTimeModel
 from neural_j.sampler.batch import BrownianBatch
@@ -25,7 +25,7 @@ def _hard_terminal_model(model: object) -> bool:
 def validate_terminal_model_contract(
     *,
     model: object,
-    benchmark: ParabolicPDE,
+    pde: ParabolicPDE,
     terminal_mode: str,
 ) -> None:
     """Validate terminal/model identity without evaluating either owner."""
@@ -52,27 +52,27 @@ def validate_terminal_model_contract(
 
     model_d = getattr(model, "d", None)
     provider_d = getattr(provider, "d", None)
-    benchmark_d = getattr(benchmark, "d", None)
+    pde_d = getattr(pde, "d", None)
     if (
         model_d is None
         or provider_d is None
-        or benchmark_d is None
+        or pde_d is None
         or int(model_d) != int(provider_d)
-        or int(model_d) != int(benchmark_d)
+        or int(model_d) != int(pde_d)
     ):
-        raise ValueError("hard_terminal model, provider, and benchmark dimensions differ")
+        raise ValueError("hard_terminal model, provider, and PDE dimensions differ")
 
     model_T = getattr(model, "T", None)
     provider_T = getattr(provider, "T", None)
-    benchmark_T = getattr(benchmark, "T", None)
+    pde_T = getattr(pde, "T", None)
     if (
         model_T is None
         or provider_T is None
-        or benchmark_T is None
+        or pde_T is None
         or float(model_T) != float(provider_T)
-        or float(model_T) != float(benchmark_T)
+        or float(model_T) != float(pde_T)
     ):
-        raise ValueError("hard_terminal model, provider, and benchmark terminal times differ")
+        raise ValueError("hard_terminal model, provider, and PDE terminal times differ")
 
     fingerprints = (
         getattr(
@@ -85,7 +85,7 @@ def validate_terminal_model_contract(
             "problem_fingerprint",
             getattr(provider, "case_fingerprint", None),
         ),
-        problem_fingerprint(benchmark),
+        problem_fingerprint(pde),
     )
     if any(not isinstance(value, str) or not value for value in fingerprints):
         raise ValueError("hard_terminal owners must define a non-empty problem fingerprint")
@@ -100,7 +100,7 @@ def validate_terminal_model_contract(
         model_parameters
         + list(provider.parameters())
         + list(provider.buffers())
-        + [benchmark.x0]
+        + [pde.x0]
     )
     if any(
         value.device != reference.device or value.dtype != reference.dtype
@@ -112,17 +112,17 @@ def validate_terminal_model_contract(
 
 
 def prepare_exact_derivatives_if_supported(
-    benchmark: object,
+    provider: object,
     t: Tensor | float,
     x: Tensor,
 ) -> object | None:
     """Prepare one exact-reference consumer, failing closed on a malformed capability."""
 
-    prepare = getattr(benchmark, "prepare_exact_derivatives", None)
+    prepare = getattr(provider, "prepare_exact_derivatives", None)
     if prepare is None:
         return None
     if not callable(prepare):
-        raise TypeError("benchmark.prepare_exact_derivatives must be callable")
+        raise TypeError("provider.prepare_exact_derivatives must be callable")
     prepared = prepare(t, x)
     required_methods = ("value", "gradient", "hessian_diagonal")
     missing = [name for name in required_methods if not callable(getattr(prepared, name, None))]
@@ -155,7 +155,7 @@ def validate_prepared_output(
 def terminal_loss(
     *,
     model,
-    benchmark: ParabolicPDE,
+    pde: ParabolicPDE,
     batch: BrownianBatch,
     terminal_mode: str,
     lambda_E: float,
@@ -168,7 +168,7 @@ def terminal_loss(
         raise ValueError("B_global must be positive")
     validate_terminal_model_contract(
         model=model,
-        benchmark=benchmark,
+        pde=pde,
         terminal_mode=terminal_mode,
     )
     zero = batch.X.new_zeros(())
@@ -179,19 +179,19 @@ def terminal_loss(
     y_T = model.value_at(batch.t[-1], x_T)
     target_points = x_T.detach()
     prepared = prepare_exact_derivatives_if_supported(
-        benchmark,
-        getattr(benchmark, "T", batch.t[-1]),
+        pde,
+        getattr(pde, "T", batch.t[-1]),
         target_points,
     )
     if prepared is None:
         target = validate_prepared_output(
-            benchmark.terminal(target_points),
+            pde.terminal(target_points),
             shape=(batch.batch_size,),
             like=target_points,
             name="terminal target",
         ).detach()
         grad_target = validate_prepared_output(
-            benchmark.terminal_grad(target_points),
+            pde.terminal_grad(target_points),
             shape=(batch.batch_size, batch.d),
             like=target_points,
             name="terminal gradient target",

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import torch
 
-from neural_j.benchmark.case_store import generate_g_brownian_case
-from neural_j.benchmark.g_brownian import G_BrownianBenchmark
+from neural_j.pde.g_brownian.case import generate_g_brownian_case
+from neural_j.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
 from neural_j.evaluator.full_hessian import (
     ExactHessianRowProvider,
     FullHessianAccumulator,
@@ -19,7 +19,7 @@ from neural_j.sampler.brownian import BrownianSampler
 def _objects(*, d: int = 3, N: int = 2, B: int = 2):
     dtype = torch.float64
     case = generate_g_brownian_case(d=d, num_modes=2, seed=31)
-    benchmark = G_BrownianBenchmark(
+    benchmark = GBrownianPDE(
         d=d,
         T=1.0,
         x0=torch.zeros(d, dtype=dtype),
@@ -89,9 +89,10 @@ def test_hard_factory_precedes_plain_space_time_and_prepared_rows_match_direct_a
 
 def test_full_hessian_batch_prepares_prediction_terminal_and_exact_once(monkeypatch):
     model, benchmark, batch = _objects(d=3, N=2, B=2)
+    oracle = GBrownianSolutionOracle(benchmark)
     calls = {"terminal": 0, "exact": 0}
     terminal_prepare = model.terminal_condition.prepare_terminal_derivatives
-    exact_prepare = benchmark.prepare_exact_derivatives
+    exact_prepare = oracle.prepare_exact_derivatives
 
     def recording_terminal(x):
         calls["terminal"] += 1
@@ -106,12 +107,13 @@ def test_full_hessian_batch_prepares_prediction_terminal_and_exact_once(monkeypa
         "prepare_terminal_derivatives",
         recording_terminal,
     )
-    monkeypatch.setattr(benchmark, "prepare_exact_derivatives", recording_exact)
+    monkeypatch.setattr(oracle, "prepare_exact_derivatives", recording_exact)
 
     accumulator = FullHessianAccumulator()
     accumulate_full_hessian_for_batch(
         model=model,
-        benchmark=benchmark,
+        pde=benchmark,
+        oracle=oracle,
         batch=batch,
         accumulator=accumulator,
     )
@@ -125,7 +127,7 @@ def test_injected_builtin_provider_owner_mismatch_fails_before_prepare(monkeypat
     model, benchmark, batch = _objects(d=2, N=1, B=2)
     other_model, other_benchmark, _ = _objects(d=2, N=1, B=2)
     prediction = HardTerminalSpaceTimeHessianRowProvider(other_model)
-    exact = ExactHessianRowProvider(other_benchmark)
+    exact = ExactHessianRowProvider(GBrownianSolutionOracle(other_benchmark))
     monkeypatch.setattr(
         prediction,
         "prepare_points",
@@ -136,7 +138,8 @@ def test_injected_builtin_provider_owner_mismatch_fails_before_prepare(monkeypat
         try:
             accumulate_full_hessian_for_batch(
                 model=model,
-                benchmark=benchmark,
+                pde=benchmark,
+                oracle=GBrownianSolutionOracle(benchmark),
                 batch=batch,
                 accumulator=FullHessianAccumulator(),
                 prediction_provider=prediction,
@@ -149,12 +152,13 @@ def test_injected_builtin_provider_owner_mismatch_fails_before_prepare(monkeypat
     try:
         accumulate_full_hessian_for_batch(
             model=model,
-            benchmark=benchmark,
+            pde=benchmark,
+            oracle=GBrownianSolutionOracle(benchmark),
             batch=batch,
             accumulator=FullHessianAccumulator(),
             exact_provider=exact,
         )
     except ValueError as exc:
-        assert "different benchmark" in str(exc)
+        assert "different oracle" in str(exc)
     else:
         raise AssertionError("mismatched exact owner was accepted")

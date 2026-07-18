@@ -7,8 +7,7 @@ import math
 from collections.abc import Sequence
 from pathlib import Path
 
-from neural_j.config.load import load_experiment_config
-from neural_j.config.schema import ExperimentConfig
+from neural_j.trainer.config import SolverConfig, load_solver_config
 from neural_j.trainer.history import read_history
 from neural_j.trainer.lr_schedule import canonical_lr_schedule, lr_for_step
 
@@ -43,7 +42,7 @@ def _event(record: dict[str, object]) -> str | None:
 
 
 def validate_training_history(
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     records: list[dict[str, object]],
 ) -> list[dict[str, object]]:
     train_records = [record for record in records if _event(record) == "train"]
@@ -84,7 +83,7 @@ def validate_training_history(
 
 def export_training_history(
     *,
-    cfg: ExperimentConfig,
+    cfg: SolverConfig,
     history_path: str | Path,
     output_dir: str | Path,
 ) -> dict[str, object]:
@@ -158,7 +157,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     export_training_history(
-        cfg=load_experiment_config(args.config),
+        cfg=load_solver_config(args.config),
         history_path=args.history,
         output_dir=args.output_dir,
     )

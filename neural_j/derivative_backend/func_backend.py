@@ -11,7 +11,7 @@ from neural_j.derivative_backend.base import (
     validate_time_block_inputs,
 )
 from neural_j.derivative_backend.outputs import TimeBlockDerivativeBundle
-from neural_j.problem.base import DerivativeRequirements, HessianChannel
+from neural_j.pde.base import DerivativeRequirements, HessianChannel
 
 
 def _profile_region(profiler, name: str):
@@ -284,7 +284,7 @@ class FuncDerivativeBackend:
         d: int,
         profiler=None,
     ) -> TimeBlockDerivativeBundle:
-        from neural_j.model.space_time import normalized_time_vector
+        from neural_j.utilities.time_input import broadcast_time_vector
 
         network = self._evaluate_space_time_block(
             model=model,
@@ -320,7 +320,9 @@ class FuncDerivativeBackend:
                 d=d,
             )
 
-            tau_scalar = normalized_time_vector(t_points, x_points) / model.T
+            tau_scalar = (
+                broadcast_time_vector(t_points, x_points, detach=True) / model.T
+            )
             beta_scalar = 1.0 - tau_scalar
             tau_vector = tau_scalar[:, None]
             beta_vector = beta_scalar[:, None]

@@ -7,7 +7,8 @@ import torch
 from torch import nn
 
 import neural_j.evaluator.validation as validation_module
-from neural_j.config.schema import ExperimentConfig
+from neural_j.trainer.config import SolverConfig
+from tests.config_factory import make_config
 from neural_j.derivative_backend.outputs import TimeBlockDerivativeBundle
 from neural_j.evaluator.metrics import left_endpoint_error_tensors
 from neural_j.model.batched_time_layers import BatchedTimeLayerModel
@@ -52,8 +53,8 @@ class ZeroSpaceTimeModel(SpaceTimeModel):
         return x[:, 0] * 0.0 + self.anchor * 0.0
 
 
-def validation_config(*, device_batch_size: int) -> ExperimentConfig:
-    cfg = ExperimentConfig()
+def validation_config(*, device_batch_size: int) -> SolverConfig:
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.pde.d = 3
     cfg.pde.T = 1.0
@@ -116,10 +117,10 @@ def run_fixed_validation(cfg, model, benchmark, batch, *, kind="periodic"):
     return validation_module.validate(
         cfg=cfg,
         model=model,
-        benchmark=benchmark,
+        pde=benchmark,
+        oracle=benchmark,
         sampler=object(),
         backend=object(),
-        driver=object(),
         kind=kind,
         batch=batch,
     )
@@ -149,10 +150,10 @@ def test_fixed_microbatch_aggregation_matches_single_batch_and_uses_global_count
     point_count = split_cfg.sampler.val_global_batch_size * split_cfg.grid.N
     rho_square_sum = 4.0 * point_count
     assert split_metrics["val/process_loss"] == pytest.approx(
-        rho_square_sum / (split_cfg.sampler.val_global_batch_size * split_cfg.h)
+        rho_square_sum / (split_cfg.sampler.val_global_batch_size * batch.h)
     )
     assert split_metrics["val/J_hat"] == pytest.approx(
-        split_cfg.h * rho_square_sum / split_cfg.sampler.val_global_batch_size
+        batch.h * rho_square_sum / split_cfg.sampler.val_global_batch_size
     )
     assert split_metrics["val/RMSE_u"] == pytest.approx(1.0)
     assert split_metrics["val/RMSE_grad"] == pytest.approx(2.0 * batch.d**0.5)
@@ -204,14 +205,15 @@ def test_validation_sampler_receives_actual_tail_microbatch_sizes(monkeypatch):
     cfg = validation_config(device_batch_size=4)
     batch = brownian_batch()
     sampler = RecordingValidationSampler(batch)
+    pde = ZeroBenchmark(d=batch.d)
 
     metrics = validation_module.validate(
         cfg=cfg,
         model=ZeroSpaceTimeModel(d=batch.d),
-        benchmark=ZeroBenchmark(d=batch.d),
+        pde=pde,
+        oracle=pde,
         sampler=sampler,
         backend=object(),
-        driver=object(),
         kind="periodic",
     )
 
@@ -342,7 +344,8 @@ def test_left_endpoint_metrics_cover_fixed_network_and_space_time_without_period
     for model in models:
         metrics = left_endpoint_error_tensors(
             model=model,
-            benchmark=benchmark,
+            pde=benchmark,
+            oracle=benchmark,
             batch=batch,
             block0=block0,
             full_hessian_row_provider=None,

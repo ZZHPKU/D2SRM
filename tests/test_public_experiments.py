@@ -11,7 +11,7 @@ import torch
 import yaml
 
 import scripts.run_experiment as run_experiment_module
-from neural_j.benchmark.case_store import generate_g_brownian_case, save_case
+from neural_j.pde.g_brownian.case import generate_g_brownian_case, save_case
 from neural_j.evaluator.path_bank import load_path_bank, sha256_file
 from scripts.collect_results import collect
 from scripts.estimate_memory import estimate, estimate_full_hessian
@@ -19,6 +19,9 @@ from scripts.run_experiment import load_suite, prepare_suite, run_suite, workloa
 
 
 ROOT = Path(__file__).parents[1]
+G_BROWNIAN_EXPERIMENTS = (
+    ROOT / "neural_j" / "pde" / "g_brownian" / "experiments"
+)
 
 
 def _strings(value):
@@ -33,7 +36,9 @@ def _strings(value):
 
 
 def _prepare_cpu_smoke_suite(tmp_path: Path, name: str) -> Path:
-    raw = yaml.safe_load((ROOT / "configs/smoke/experiment_1.yaml").read_text())
+    raw = yaml.safe_load(
+        (G_BROWNIAN_EXPERIMENTS / "smoke/experiment_1.yaml").read_text()
+    )
     raw["base_config"]["runtime"] = {
         "device": "cpu",
         "dtype": "float32",
@@ -58,17 +63,23 @@ def test_paper_specs_match_the_reported_workload_matrix():
         },
     }
     for experiment_id, run_ids in expected.items():
-        path = ROOT / "configs" / "paper" / f"experiment_{experiment_id}.yaml"
+        path = G_BROWNIAN_EXPERIMENTS / "paper" / f"experiment_{experiment_id}.yaml"
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        base = run_experiment_module._merge_config_mappings(
+            yaml.safe_load(
+                (ROOT / raw["defaults"]).read_text(encoding="utf-8")
+            ),
+            raw["base_config"],
+        )
         assert {run["id"] for run in raw["runs"]} == run_ids
-        assert raw["base_config"]["runtime"] == {
+        assert base["runtime"] == {
             "device": "cuda",
             "dtype": "float32",
             "amp": False,
             "log_peak_memory": True,
         }
-        assert raw["base_config"]["sampler"]["device_batch_size"] is None
-        assert raw["base_config"]["sampler"]["val_device_batch_size"] is None
+        assert base["sampler"]["device_batch_size"] is None
+        assert base["sampler"]["val_device_batch_size"] is None
         assert all(not Path(run["case_file"]).is_absolute() for run in raw["runs"])
 
 
@@ -77,7 +88,9 @@ def test_paper_specs_match_the_reported_workload_matrix():
     ["../escape", "nested/workload", "/tmp/escape", ".", "..", "bad id"],
 )
 def test_prepare_rejects_workload_ids_that_are_not_path_safe(tmp_path, workload_id):
-    raw = yaml.safe_load((ROOT / "configs/smoke/experiment_1.yaml").read_text())
+    raw = yaml.safe_load(
+        (G_BROWNIAN_EXPERIMENTS / "smoke/experiment_1.yaml").read_text()
+    )
     raw["runs"][0]["id"] = workload_id
     config = tmp_path / "invalid-workload.yaml"
     config.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
@@ -90,12 +103,16 @@ def test_smoke_specs_prepare_portable_manifests(tmp_path):
     for experiment_id, count in ((1, 4), (2, 2), (3, 2)):
         suite = tmp_path / f"experiment_{experiment_id}"
         prepare_suite(
-            ROOT / "configs" / "smoke" / f"experiment_{experiment_id}.yaml",
+            G_BROWNIAN_EXPERIMENTS / "smoke" / f"experiment_{experiment_id}.yaml",
             suite,
         )
         root, manifest = load_suite(suite)
         assert root == suite.resolve()
         assert manifest["experiment"]["id"] == experiment_id
+        assert manifest["defaults_config"] == "configs/default.yaml"
+        assert manifest["defaults_config_sha256"] == sha256_file(
+            ROOT / "configs/default.yaml"
+        )
         assert len(manifest["workloads"]) == count
         for workload in manifest["workloads"]:
             case_file = workload["config"]["pde"]["case_file"]
@@ -113,7 +130,7 @@ def test_smoke_specs_prepare_portable_manifests(tmp_path):
 
 def test_workload_config_rejects_a_replaced_frozen_case(tmp_path):
     suite = tmp_path / "experiment_1"
-    prepare_suite(ROOT / "configs/smoke/experiment_1.yaml", suite)
+    prepare_suite(G_BROWNIAN_EXPERIMENTS / "smoke/experiment_1.yaml", suite)
     root, manifest = load_suite(suite)
     workload = manifest["workloads"][0]
     case_path = root / workload["config"]["pde"]["case_file"]
@@ -138,7 +155,7 @@ def test_workload_config_rejects_a_replaced_frozen_case(tmp_path):
 
 def test_temporal_smoke_path_banks_are_coupled_across_grids(tmp_path):
     suite = tmp_path / "experiment_3"
-    prepare_suite(ROOT / "configs/smoke/experiment_3.yaml", suite)
+    prepare_suite(G_BROWNIAN_EXPERIMENTS / "smoke/experiment_3.yaml", suite)
     _, manifest = load_suite(suite)
     seed = str(manifest["workloads"][0]["config"]["sampler"]["val_seed"])
     banks = manifest["path_banks"]["validation"][seed]
@@ -152,7 +169,7 @@ def test_temporal_smoke_path_banks_are_coupled_across_grids(tmp_path):
 
 def test_run_rejects_a_tampered_path_bank_before_training(monkeypatch, tmp_path):
     suite = tmp_path / "experiment_1"
-    prepare_suite(ROOT / "configs/smoke/experiment_1.yaml", suite)
+    prepare_suite(G_BROWNIAN_EXPERIMENTS / "smoke/experiment_1.yaml", suite)
     _, manifest = load_suite(suite)
     workload = manifest["workloads"][0]
     seed = str(workload["config"]["sampler"]["val_seed"])
@@ -194,7 +211,7 @@ def test_run_rejects_explicit_zero_device_batches(
     tmp_path, validation_batch, full_batch, name
 ):
     suite = tmp_path / "experiment_1"
-    prepare_suite(ROOT / "configs/smoke/experiment_1.yaml", suite)
+    prepare_suite(G_BROWNIAN_EXPERIMENTS / "smoke/experiment_1.yaml", suite)
     with pytest.raises(ValueError, match=name):
         run_suite(
             suite,
@@ -209,7 +226,7 @@ def test_run_rejects_explicit_zero_device_batches(
 
 def test_memory_estimator_rejects_batches_that_would_be_truncated(tmp_path):
     suite = tmp_path / "experiment_1"
-    prepare_suite(ROOT / "configs/smoke/experiment_1.yaml", suite)
+    prepare_suite(G_BROWNIAN_EXPERIMENTS / "smoke/experiment_1.yaml", suite)
     with pytest.raises(ValueError, match="training global batch"):
         estimate(
             suite=suite,

@@ -1,25 +1,26 @@
 from copy import deepcopy
-from pathlib import Path
-
+import importlib.util
 import pytest
+import yaml
 
-from neural_j.config.load import (
-    experiment_config_from_mapping,
-    load_experiment_config,
+from neural_j.trainer.config import (
+    SolverConfig,
+    load_global_config,
+    load_solver_config,
+    solver_config_from_mapping,
 )
-from neural_j.config.schema import ExperimentConfig
-
-
-DEFAULT_CONFIG_PATH = Path(__file__).parents[1] / "neural_j" / "config" / "defaults.yaml"
+from tests.config_factory import DEFAULT_CONFIG_PATH, make_config
 
 
 def default_mapping() -> dict[str, object]:
-    return ExperimentConfig().to_dict()
+    return make_config().to_dict()
 
 
-def test_default_yaml_loads_strictly_without_environment_validation():
-    cfg = load_experiment_config(DEFAULT_CONFIG_PATH)
+def test_global_default_yaml_loads_without_selecting_a_pde():
+    raw = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+    cfg = load_global_config(DEFAULT_CONFIG_PATH)
 
+    assert "pde" not in raw
     assert cfg.runtime.device == "cuda"
     assert cfg.runtime.dtype == "float32"
     assert cfg.sampler.global_batch_size == 64
@@ -33,9 +34,24 @@ def test_default_yaml_loads_strictly_without_environment_validation():
     assert cfg.validation.frequency == 100
     assert cfg.validation.include_full_hessian_final is False
     assert cfg.train.lr_schedule == []
-    assert cfg.pde.diagonal_abs_coefficient == 0.25
+    assert cfg.pde is None
     assert cfg.unsafe.allow_elu is False
     assert cfg.unsafe.allow_relu is False
+
+
+def test_complete_solver_loader_requires_an_explicit_pde_section():
+    with pytest.raises(
+        ValueError,
+        match="missing required configuration field: pde",
+    ):
+        load_solver_config(DEFAULT_CONFIG_PATH)
+
+
+def test_removed_packages_and_modules_have_no_compatibility_imports():
+    assert importlib.util.find_spec("neural_j.config") is None
+    assert importlib.util.find_spec("neural_j.experiment") is None
+    assert importlib.util.find_spec("neural_j._config_io") is None
+    assert importlib.util.find_spec("neural_j.time_normalization") is None
 
 
 @pytest.mark.parametrize("section", list(default_mapping()))
@@ -47,14 +63,12 @@ def test_missing_root_sections_are_rejected_with_complete_paths(section):
         ValueError,
         match=rf"missing required configuration field: {section}\b",
     ):
-        experiment_config_from_mapping(raw)
+        solver_config_from_mapping(raw)
 
 
-def test_direct_dataclass_construction_still_uses_schema_defaults():
-    assert ExperimentConfig().validation.frequency == 100
-    assert ExperimentConfig().runtime.dtype == "float32"
-    assert ExperimentConfig().model.space_time_ansatz == "plain"
-    assert ExperimentConfig().train.lr_schedule == []
+def test_dataclass_construction_does_not_define_a_second_default_source():
+    with pytest.raises(TypeError, match="required positional argument"):
+        SolverConfig()
 
 
 @pytest.mark.parametrize(
@@ -75,7 +89,7 @@ def test_missing_nested_fields_are_rejected_with_complete_paths(section, field):
         ValueError,
         match=rf"missing required configuration field: {escaped_path}",
     ):
-        experiment_config_from_mapping(raw)
+        solver_config_from_mapping(raw)
 
 
 @pytest.mark.parametrize(
@@ -98,7 +112,7 @@ def test_unknown_nested_keys_report_the_complete_path(section):
     raw[section]["unexpected"] = 1
 
     with pytest.raises(ValueError, match=rf"\b{section}\.unexpected\b"):
-        experiment_config_from_mapping(raw)
+        solver_config_from_mapping(raw)
 
 
 def test_unknown_root_key_is_rejected():
@@ -106,7 +120,7 @@ def test_unknown_root_key_is_rejected():
     raw["unexpected"] = {}
 
     with pytest.raises(ValueError, match=r"\bunexpected\b"):
-        experiment_config_from_mapping(raw)
+        solver_config_from_mapping(raw)
 
 
 def test_all_unknown_keys_in_a_section_are_reported_with_complete_paths():
@@ -115,7 +129,7 @@ def test_all_unknown_keys_in_a_section_are_reported_with_complete_paths():
     raw["sampler"]["other"] = 5
 
     with pytest.raises(ValueError) as exc_info:
-        experiment_config_from_mapping(raw)
+        solver_config_from_mapping(raw)
 
     message = str(exc_info.value)
     assert "sampler.batch_size" in message
@@ -124,12 +138,12 @@ def test_all_unknown_keys_in_a_section_are_reported_with_complete_paths():
 
 def test_root_and_section_values_must_be_mappings():
     with pytest.raises(TypeError, match=r"<root>.*mapping.*list"):
-        experiment_config_from_mapping([])
+        solver_config_from_mapping([])
 
     raw = default_mapping()
     raw["sampler"] = []
     with pytest.raises(TypeError, match=r"sampler.*mapping.*list"):
-        experiment_config_from_mapping(raw)
+        solver_config_from_mapping(raw)
 
 
 @pytest.mark.parametrize(
@@ -152,7 +166,7 @@ def test_scalar_and_collection_type_errors_report_complete_paths(path, value, ex
     raw[path[0]][path[1]] = value
 
     with pytest.raises(TypeError, match=expected_path):
-        experiment_config_from_mapping(raw)
+        solver_config_from_mapping(raw)
 
 
 def test_integer_yaml_numbers_are_accepted_for_float_fields_and_normalized():
@@ -161,7 +175,7 @@ def test_integer_yaml_numbers_are_accepted_for_float_fields_and_normalized():
     raw["pde"]["diagonal_abs_coefficient"] = 0
     raw["loss"]["lambda_E"] = 0
 
-    cfg = experiment_config_from_mapping(raw)
+    cfg = solver_config_from_mapping(raw)
 
     assert cfg.pde.T == 1.0
     assert type(cfg.pde.T) is float
@@ -176,15 +190,18 @@ def test_case_generation_fields_accept_null_at_strict_loading_boundary(field):
     raw = default_mapping()
     raw["pde"][field] = None
 
-    cfg = experiment_config_from_mapping(raw)
+    cfg = solver_config_from_mapping(raw)
 
     assert getattr(cfg.pde, field) is None
 
 
-@pytest.mark.parametrize("value", ["directional_projection", "full_gradient"])
-def test_driver_z_channel_strictly_accepts_only_none(value):
+@pytest.mark.parametrize(
+    "field",
+    ["driver_z_channel", "driver_hessian_channel", "loss_trace_channel"],
+)
+def test_removed_driver_selector_fields_are_rejected(field):
     raw = default_mapping()
-    raw["derivative"]["driver_z_channel"] = value
+    raw["derivative"][field] = "obsolete"
 
-    with pytest.raises(TypeError, match="derivative.driver_z_channel"):
-        experiment_config_from_mapping(raw)
+    with pytest.raises(ValueError, match=rf"derivative\.{field}"):
+        solver_config_from_mapping(raw)

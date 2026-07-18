@@ -1,0 +1,144 @@
+schema_version: 2
+defaults: configs/default.yaml
+experiment:
+  id: 3
+  name: temporal_refinement
+base_config:
+  pde:
+    problem_id: g_brownian
+    d: 100
+    T: 1.0
+    x0: 0.0
+    case_file: ../../cases/alpha_0p25.json
+    case_seed: null
+    num_modes: null
+    phase_min_abs_sin: null
+    diagonal_abs_coefficient: 0.25
+  sampler:
+    global_batch_size: 256
+    val_global_batch_size: 2048
+    train_seed: 20260721
+    val_seed: 20260731
+  model:
+    mode: space_time
+    space_time_ansatz: hard_terminal
+  train:
+    lr_schedule:
+      - start_step: 2001
+        lr: 0.0003
+      - start_step: 3501
+        lr: 0.0001
+    steps: 5000
+  validation:
+    frequency: 0
+evaluation:
+  checkpoint_frequency: 100
+  test_global_batch_size: 4096
+  test_seed: 20260801
+  union_grid_N: 2800
+runs:
+  - id: n100_r1
+    case_file: ../../cases/alpha_0p25.json
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      grid: {N: 100}
+      sampler: {train_seed: 20260721}
+  - id: n100_r2
+    case_file: ../../cases/alpha_0p25_seed_20260710.json
+    model_init_seed: 20260712
+    validation_seed: 20260732
+    overrides:
+      grid: {N: 100}
+      sampler: {train_seed: 20260722}
+  - id: n100_r3
+    case_file: ../../cases/alpha_0p25_seed_20260711.json
+    model_init_seed: 20260713
+    validation_seed: 20260733
+    overrides:
+      grid: {N: 100}
+      sampler: {train_seed: 20260723}
+  - id: n140_r1
+    case_file: ../../cases/alpha_0p25.json
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      grid: {N: 140}
+      sampler: {train_seed: 20260721}
+  - id: n140_r2
+    case_file: ../../cases/alpha_0p25_seed_20260710.json
+    model_init_seed: 20260712
+    validation_seed: 20260732
+    overrides:
+      grid: {N: 140}
+      sampler: {train_seed: 20260722}
+  - id: n140_r3
+    case_file: ../../cases/alpha_0p25_seed_20260711.json
+    model_init_seed: 20260713
+    validation_seed: 20260733
+    overrides:
+      grid: {N: 140}
+      sampler: {train_seed: 20260723}
+  - id: n200_r1
+    case_file: ../../cases/alpha_0p25.json
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      grid: {N: 200}
+      sampler: {train_seed: 20260721}
+  - id: n200_r2
+    case_file: ../../cases/alpha_0p25_seed_20260710.json
+    model_init_seed: 20260712
+    validation_seed: 20260732
+    overrides:
+      grid: {N: 200}
+      sampler: {train_seed: 20260722}
+  - id: n200_r3
+    case_file: ../../cases/alpha_0p25_seed_20260711.json
+    model_init_seed: 20260713
+    validation_seed: 20260733
+    overrides:
+      grid: {N: 200}
+      sampler: {train_seed: 20260723}
+  - id: n280_r1
+    case_file: ../../cases/alpha_0p25.json
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      grid: {N: 280}
+      sampler: {train_seed: 20260721}
+  - id: n280_r2
+    case_file: ../../cases/alpha_0p25_seed_20260710.json
+    model_init_seed: 20260712
+    validation_seed: 20260732
+    overrides:
+      grid: {N: 280}
+      sampler: {train_seed: 20260722}
+  - id: n280_r3
+    case_file: ../../cases/alpha_0p25_seed_20260711.json
+    model_init_seed: 20260713
+    validation_seed: 20260733
+    overrides:
+      grid: {N: 280}
+      sampler: {train_seed: 20260723}
+  - id: n400_r1
+    case_file: ../../cases/alpha_0p25.json
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      grid: {N: 400}
+      sampler: {train_seed: 20260721}
+  - id: n400_r2
+    case_file: ../../cases/alpha_0p25_seed_20260710.json
+    model_init_seed: 20260712
+    validation_seed: 20260732
+    overrides:
+      grid: {N: 400}
+      sampler: {train_seed: 20260722}
+  - id: n400_r3
+    case_file: ../../cases/alpha_0p25_seed_20260711.json
+    model_init_seed: 20260713
+    validation_seed: 20260733
+    overrides:
+      grid: {N: 400}
+      sampler: {train_seed: 20260723}

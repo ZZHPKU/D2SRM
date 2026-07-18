@@ -6,7 +6,8 @@ import pytest
 import torch
 from torch import nn
 
-from neural_j.config.schema import ExperimentConfig
+from neural_j.trainer.config import SolverConfig
+from tests.config_factory import make_config
 from neural_j.derivative_backend.outputs import TimeBlockDerivativeBundle
 from neural_j.residual.time_block import TimeBlockResidualResult
 from neural_j.sampler.batch import BrownianBatch
@@ -177,7 +178,7 @@ def test_cuda_peak_tracker_synchronizes_reads_resets_and_merges_segments(monkeyp
 
 
 def test_cpu_train_skips_memory_metrics_when_disabled(monkeypatch):
-    cfg = ExperimentConfig()
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.runtime.dtype = "float64"
     cfg.runtime.log_peak_memory = False
@@ -237,10 +238,9 @@ def test_cpu_train_skips_memory_metrics_when_disabled(monkeypatch):
     metrics = trainer_loop.train_step(
         cfg=cfg,
         model=model,
-        benchmark=object(),
+        pde=object(),
         sampler=object(),
         backend=object(),
-        driver=object(),
         optimizer=torch.optim.SGD(model.parameters(), lr=0.0),
         batch=batch,
     )

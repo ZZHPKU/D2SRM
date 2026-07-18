@@ -3,8 +3,15 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from neural_j.config.schema import ExperimentConfig
+import neural_j.pde as pde_api
+from neural_j.trainer.config import SolverConfig
+from tests.config_factory import make_config
 from neural_j.derivative_backend.func_backend import FuncDerivativeBackend
+from neural_j.pde.g_brownian import GBrownianPDE
+from neural_j.pde.examples.full_hessian import (
+    FullHessianExampleOracle,
+    FullHessianExamplePDE,
+)
 from neural_j.evaluator.checkpoint_selection import (
     select_checkpoint_by_validation_loss,
     verify_selection_artifact,
@@ -12,9 +19,7 @@ from neural_j.evaluator.checkpoint_selection import (
 from neural_j.evaluator.validation import validate
 from neural_j.model.batched_time_layers import BatchedTimeLayerModel
 from neural_j.model.space_time import SpaceTimeModel
-from neural_j.problem import (
-    DenseHessianManufacturedOracle,
-    DenseHessianManufacturedPDE,
+from neural_j.pde import (
     DerivativeRequirements,
     HessianChannel,
 )
@@ -65,14 +70,17 @@ class TraceOnlyPDE:
         return x.new_zeros(x.shape[0]) * derivatives.trace
 
 
-def small_config(*, d: int, T: float, dtype: str = "float64") -> ExperimentConfig:
-    cfg = ExperimentConfig()
+def test_pde_root_exports_contracts_only():
+    assert not hasattr(pde_api, "FullHessianExamplePDE")
+    assert not hasattr(pde_api, "GBrownianPDE")
+
+
+def small_config(*, d: int, T: float, dtype: str = "float64") -> SolverConfig:
+    cfg = make_config()
+    cfg.pde = None
     cfg.runtime.device = "cpu"
     cfg.runtime.dtype = dtype
     cfg.runtime.log_peak_memory = False
-    cfg.pde.d = d
-    cfg.pde.T = T
-    cfg.pde.x0 = 0.0
     cfg.grid.N = 2
     cfg.sampler.global_batch_size = 2
     cfg.sampler.device_batch_size = 2
@@ -164,14 +172,14 @@ def test_batched_time_layer_full_hessian_matches_torch_func():
     torch.testing.assert_close(result.full_hessian, expected)
 
 
-def test_dense_hessian_problem_builds_full_backend_and_optional_oracle():
+def test_full_hessian_example_builds_full_backend_and_optional_oracle():
     cfg = small_config(d=3, T=0.5)
-    pde = DenseHessianManufacturedPDE(
+    pde = FullHessianExamplePDE(
         d=3,
         T=0.5,
         x0=torch.zeros(3, dtype=torch.float64),
     )
-    oracle = DenseHessianManufacturedOracle(pde)
+    oracle = FullHessianExampleOracle(pde)
     components = build_training_components(cfg, pde=pde, oracle=oracle)
     assert components["pde"] is pde
     assert components["oracle"] is oracle
@@ -211,7 +219,7 @@ def test_dense_hessian_problem_builds_full_backend_and_optional_oracle():
 def test_generic_hard_terminal_uses_autodiff_fallback_for_full_hessian():
     cfg = small_config(d=2, T=0.5)
     cfg.model.space_time_ansatz = "hard_terminal"
-    pde = DenseHessianManufacturedPDE(
+    pde = FullHessianExamplePDE(
         d=2,
         T=0.5,
         x0=torch.zeros(2, dtype=torch.float64),
@@ -219,7 +227,7 @@ def test_generic_hard_terminal_uses_autodiff_fallback_for_full_hessian():
     components = build_training_components(
         cfg,
         pde=pde,
-        oracle=DenseHessianManufacturedOracle(pde),
+        oracle=FullHessianExampleOracle(pde),
     )
     batch = components["sampler"].sample_val_batch()
     result = residual_time_block(
@@ -264,7 +272,7 @@ def test_custom_trace_only_problem_runs_without_oracle_and_checkpoints(tmp_path)
         pde=pde,
         map_location="cpu",
     )
-    assert payload["benchmark_signature"]["benchmark"] == pde.problem_id
+    assert payload["problem_signature"]["problem_id"] == pde.problem_id
     assert any(record.get("event") == "validation" for record in records)
 
 

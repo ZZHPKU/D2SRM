@@ -12,15 +12,14 @@ from pathlib import Path
 
 import torch
 
-from neural_j.problem.base import initial_state_tensor
-from neural_j.config.batch_sizes import effective_train_batch_sizes
-from neural_j.config.load import experiment_config_from_mapping
-from neural_j.config.validate import resolve_dtype
+from neural_j.pde.base import initial_state_tensor
+from neural_j.trainer.config import resolve_dtype, solver_config_from_mapping
 from neural_j.evaluator.checkpoint_selection import verify_selection_artifact
 from neural_j.evaluator.path_bank import load_path_bank, sha256_file
 from neural_j.evaluator.validation import validate
+from neural_j.sampler.config import effective_train_batch_sizes
 from neural_j.trainer.checkpoint import CHECKPOINT_SCHEMA_VERSION, load_checkpoint
-from neural_j.trainer.compatibility import portable_config_mapping
+from neural_j.trainer.resume import portable_config_mapping
 from neural_j.trainer.experiment import build_training_components
 from neural_j.trainer.rng import preserve_global_torch_rng
 
@@ -92,7 +91,7 @@ def _prepare_config(run_dir: Path):
         }
     )
     mapping["pde"] = pde
-    return raw_config, experiment_config_from_mapping(mapping), case_path
+    return raw_config, solver_config_from_mapping(mapping), case_path
 
 
 def _selected_checkpoint(
@@ -163,7 +162,7 @@ def evaluate_selected_checkpoint_on_test_bank(
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f"test output_dir must be absent or empty: {output}")
     raw_config, cfg, case_path = _prepare_config(run)
-    train_global, train_device = effective_train_batch_sizes(cfg)
+    train_global, train_device = effective_train_batch_sizes(cfg.sampler)
     if (
         isinstance(device_batch_size, bool)
         or not isinstance(device_batch_size, int)
@@ -207,7 +206,10 @@ def evaluate_selected_checkpoint_on_test_bank(
             pde=components["pde"],
         )
         if payload.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
-            raise ValueError("held-out test requires a schema-v3 checkpoint")
+            raise ValueError(
+                "held-out test requires a "
+                f"schema-v{CHECKPOINT_SCHEMA_VERSION} checkpoint"
+            )
         if payload.get("resume_fidelity") != "exact":
             raise ValueError("held-out test requires an exact checkpoint")
         checkpoint_config = payload.get("cfg")

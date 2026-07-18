@@ -7,12 +7,11 @@ import torch
 from torch import Tensor
 
 from neural_j.derivative_backend.outputs import DerivativeBundle, TimeBlockDerivativeBundle
-from neural_j.driver.base import Driver
 from neural_j.model.batched_time_layers import BatchedTimeLayerModel
 from neural_j.model.space_time import SpaceTimeModel
 from neural_j.residual.terminal_mode import validate_terminal_model_contract
 from neural_j.sampler.batch import BrownianBatch
-from neural_j.problem.base import (
+from neural_j.pde.base import (
     DerivativeRequirements,
     HessianChannel,
     ParabolicPDE,
@@ -128,14 +127,14 @@ def _internal_next_values(
 def _terminal_next_values(
     *,
     model: SpaceTimeModel | BatchedTimeLayerModel,
-    benchmark: ParabolicPDE,
+    pde: ParabolicPDE,
     terminal_mode: str,
     x_terminal: Tensor,
     batch: BrownianBatch,
 ) -> Tensor:
     x_flat = x_terminal.reshape(-1, batch.d).detach()
     if terminal_mode == "exact_terminal":
-        values = benchmark.terminal(x_flat).detach()
+        values = pde.terminal(x_flat).detach()
     elif terminal_mode == "network_terminal":
         if not isinstance(model, SpaceTimeModel):
             raise ValueError("network_terminal is only supported by SpaceTimeModel")
@@ -151,18 +150,12 @@ def residual_time_block(
     i_end: int,
     batch: BrownianBatch,
     model: SpaceTimeModel | BatchedTimeLayerModel,
-    pde: ParabolicPDE | None = None,
-    benchmark: ParabolicPDE | None = None,
+    pde: ParabolicPDE,
     backend,
-    driver: Driver | None = None,
     terminal_mode: str,
     training: bool,
     profiler=None,
 ) -> TimeBlockResidualResult:
-    if pde is None:
-        pde = benchmark
-    if pde is None:
-        raise TypeError("residual_time_block requires a ParabolicPDE")
     if not (0 <= i_start < i_end <= batch.N):
         raise ValueError(
             f"residual range must satisfy 0 <= i_start < i_end <= {batch.N}; "
@@ -172,7 +165,7 @@ def residual_time_block(
         raise TypeError(f"unsupported model type: {type(model)!r}")
     validate_terminal_model_contract(
         model=model,
-        benchmark=pde,
+        pde=pde,
         terminal_mode=terminal_mode,
     )
 
@@ -222,7 +215,7 @@ def residual_time_block(
     if includes_terminal:
         boundary_values = _terminal_next_values(
             model=model,
-            benchmark=pde,
+            pde=pde,
             terminal_mode=terminal_mode,
             x_terminal=x_boundary,
             batch=batch,
@@ -241,26 +234,17 @@ def residual_time_block(
     x_flat = x_block.reshape(L * B, batch.d)
     derivatives_flat = flatten_time_block_derivatives(derivatives)
     nonlinearity = getattr(pde, "nonlinearity", None)
-    if callable(nonlinearity):
-        f_hat_flat = nonlinearity(
-            t_flat,
-            x_flat,
-            derivatives_flat.y,
-            derivatives_flat,
-        )
-    elif driver is not None:
-        f_hat_flat = driver(
-            t_flat,
-            x_flat,
-            derivatives_flat.y,
-            derivatives_flat,
-            pde,
-        )
-    else:
+    if not callable(nonlinearity):
         raise TypeError("ParabolicPDE.nonlinearity must be callable")
+    f_hat_flat = nonlinearity(
+        t_flat,
+        x_flat,
+        derivatives_flat.y,
+        derivatives_flat,
+    )
     if not torch.is_tensor(f_hat_flat) or f_hat_flat.shape != (L * B,):
         shape = None if not torch.is_tensor(f_hat_flat) else tuple(f_hat_flat.shape)
-        raise ValueError(f"driver must return shape {(L * B,)}, got {shape}")
+        raise ValueError(f"PDE nonlinearity must return shape {(L * B,)}, got {shape}")
     f_hat = f_hat_flat.reshape(L, B)
     rho = (
         y_next

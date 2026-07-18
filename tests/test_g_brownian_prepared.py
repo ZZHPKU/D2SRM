@@ -7,18 +7,17 @@ from dataclasses import FrozenInstanceError
 import pytest
 import torch
 
-from neural_j.benchmark.case_store import (
+from neural_j.pde.g_brownian.case import (
     CASE_SCHEMA_VERSION,
     GBrownianCase,
     generate_g_brownian_case,
     load_case,
     save_case,
 )
-from neural_j.benchmark.g_brownian import G_BrownianBenchmark
-from neural_j.benchmark.g_brownian_modes import g_brownian_mode_coefficients
-from neural_j.config.schema import PDEConfig
+from neural_j.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
+from neural_j.pde.g_brownian.derivatives import g_brownian_mode_coefficients
+from neural_j.pde.g_brownian.config import GBrownianConfig, build_g_brownian_pde
 from neural_j.derivative_backend.outputs import DerivativeBundle
-from neural_j.driver.g_brownian import GBrownianDriver
 
 
 def _benchmark(
@@ -26,14 +25,14 @@ def _benchmark(
     d: int = 3,
     T: float = 1.25,
     diagonal_abs_coefficient: float = 0.25,
-) -> G_BrownianBenchmark:
+) -> GBrownianPDE:
     case = generate_g_brownian_case(
         d=d,
         num_modes=2,
         seed=19,
         diagonal_abs_coefficient=diagonal_abs_coefficient,
     )
-    return G_BrownianBenchmark(
+    return GBrownianPDE(
         d=d,
         T=T,
         x0=torch.zeros(d, dtype=torch.float64),
@@ -128,6 +127,7 @@ def test_mode_coefficients_and_all_prepared_channels_match_direct_formulas(
         d=4,
         diagonal_abs_coefficient=diagonal_abs_coefficient,
     )
+    oracle = GBrownianSolutionOracle(benchmark)
     P, d = 3, benchmark.d
     x = torch.randn(P, d, dtype=torch.float64)
     t = torch.linspace(0.1, 0.9, P, dtype=torch.float64)
@@ -147,7 +147,7 @@ def test_mode_coefficients_and_all_prepared_channels_match_direct_formulas(
     torch.testing.assert_close(coefficients.a, expected_a)
     torch.testing.assert_close(coefficients.c, expected_c)
 
-    prepared = benchmark.prepare_exact_derivatives(t, x)
+    prepared = oracle.prepare_exact_derivatives(t, x)
     projection = delta @ case.w.T
     expected_diag = expected_c @ case.w.square()
     row_ids = torch.tensor([3, 0], dtype=torch.long)
@@ -188,16 +188,17 @@ def test_mode_coefficients_and_all_prepared_channels_match_direct_formulas(
 
 
 @pytest.mark.parametrize("diagonal_abs_coefficient", [0.25, 0.125])
-def test_manufactured_solution_satisfies_matching_driver_pde(
+def test_manufactured_solution_satisfies_matching_pde(
     diagonal_abs_coefficient,
 ):
     benchmark = _benchmark(
         d=4,
         diagonal_abs_coefficient=diagonal_abs_coefficient,
     )
+    oracle = GBrownianSolutionOracle(benchmark)
     x = torch.randn(5, benchmark.d, dtype=torch.float64)
     t = torch.linspace(0.0, benchmark.T, x.shape[0], dtype=torch.float64)
-    prepared = benchmark.prepare_exact_derivatives(t, x)
+    prepared = oracle.prepare_exact_derivatives(t, x)
     diagonal = prepared.hessian_diagonal()
     derivatives = DerivativeBundle(
         y=prepared.value(),
@@ -207,17 +208,16 @@ def test_manufactured_solution_satisfies_matching_driver_pde(
         diag_hessian=diagonal,
         trace=prepared.laplacian(),
     )
-    driver_value = GBrownianDriver()(
+    nonlinearity = benchmark.nonlinearity(
         t,
         x,
         derivatives.y,
         derivatives,
-        benchmark,
     )
 
     torch.testing.assert_close(
-        prepared.dt() + 0.5 * prepared.laplacian() + driver_value,
-        torch.zeros_like(driver_value),
+        prepared.dt() + 0.5 * prepared.laplacian() + nonlinearity,
+        torch.zeros_like(nonlinearity),
     )
 
 
@@ -229,7 +229,7 @@ def test_benchmark_rejects_a_coefficient_different_from_its_case():
         diagonal_abs_coefficient=0.125,
     )
     with pytest.raises(ValueError, match="does not match the frozen case"):
-        G_BrownianBenchmark(
+        GBrownianPDE(
             d=3,
             T=1.0,
             x0=torch.zeros(3, dtype=torch.float64),
@@ -238,7 +238,7 @@ def test_benchmark_rejects_a_coefficient_different_from_its_case():
         )
 
 
-def test_benchmark_from_config_rejects_case_file_coefficient_mismatch(tmp_path):
+def test_registry_builder_rejects_case_file_coefficient_mismatch(tmp_path):
     case_path = tmp_path / "case.json"
     save_case(
         generate_g_brownian_case(
@@ -249,8 +249,11 @@ def test_benchmark_from_config_rejects_case_file_coefficient_mismatch(tmp_path):
         ),
         case_path,
     )
-    cfg = PDEConfig(
+    cfg = GBrownianConfig(
+        problem_id="g_brownian",
         d=3,
+        T=1.0,
+        x0=0.0,
         case_file=str(case_path),
         case_seed=None,
         num_modes=None,
@@ -259,7 +262,7 @@ def test_benchmark_from_config_rejects_case_file_coefficient_mismatch(tmp_path):
     )
 
     with pytest.raises(ValueError, match="does not match the frozen case"):
-        G_BrownianBenchmark.from_config(
+        build_g_brownian_pde(
             cfg,
             device=torch.device("cpu"),
             dtype=torch.float64,
@@ -268,9 +271,10 @@ def test_benchmark_from_config_rejects_case_file_coefficient_mismatch(tmp_path):
 
 def test_exact_wrappers_keep_x_graph_but_detach_time_and_terminal_prepare_is_analytic():
     benchmark = _benchmark(d=2)
+    oracle = GBrownianSolutionOracle(benchmark)
     x = torch.randn(4, 2, dtype=torch.float64, requires_grad=True)
     t = torch.linspace(0.0, 1.0, 4, dtype=torch.float64, requires_grad=True)
-    value = benchmark.exact_u(t, x)
+    value = oracle.exact_u(t, x)
     grad_x = torch.autograd.grad(value.sum(), x, create_graph=True)[0]
     second = torch.autograd.grad(grad_x[:, 0].sum(), x)[0]
 
@@ -278,6 +282,7 @@ def test_exact_wrappers_keep_x_graph_but_detach_time_and_terminal_prepare_is_ana
     assert grad_x.shape == x.shape
     assert second.shape == x.shape
     assert t.grad is None
+    assert not hasattr(benchmark, "exact_u")
 
     terminal = benchmark.terminal_condition()
     terminal_prepared = terminal.prepare_terminal_derivatives(x)
@@ -287,10 +292,11 @@ def test_exact_wrappers_keep_x_graph_but_detach_time_and_terminal_prepare_is_ana
 
 def test_terminal_provider_matches_exact_terminal_and_remains_twice_differentiable():
     benchmark = _benchmark(d=3)
+    oracle = GBrownianSolutionOracle(benchmark)
     terminal = benchmark.terminal_condition()
     x = torch.randn(5, 3, dtype=torch.float64, requires_grad=True)
     value = terminal.terminal_value(x)
-    expected = benchmark.exact_u(benchmark.T, x)
+    expected = oracle.exact_u(benchmark.T, x)
     grad = torch.autograd.grad(value.sum(), x, create_graph=True)[0]
     diagonal = []
     for index in range(benchmark.d):
@@ -298,10 +304,10 @@ def test_terminal_provider_matches_exact_terminal_and_remains_twice_differentiab
         diagonal.append(row[:, index])
 
     torch.testing.assert_close(value, expected)
-    torch.testing.assert_close(grad, benchmark.exact_grad_u(benchmark.T, x))
+    torch.testing.assert_close(grad, oracle.exact_grad_u(benchmark.T, x))
     torch.testing.assert_close(
         torch.stack(diagonal, dim=-1),
-        benchmark.exact_hessian_diag(benchmark.T, x),
+        oracle.exact_hessian_diag(benchmark.T, x),
     )
     assert terminal.state_dict() == {}
     assert terminal.case_fingerprint == benchmark.case_fingerprint

@@ -14,10 +14,8 @@ from pathlib import Path
 
 import torch
 
-from neural_j.problem.base import initial_state_tensor, problem_fingerprint
-from neural_j.config.load import experiment_config_from_mapping
-from neural_j.config.schema import ExperimentConfig
-from neural_j.config.validate import resolve_dtype
+from neural_j.pde.base import initial_state_tensor, problem_fingerprint
+from neural_j.trainer.config import SolverConfig, resolve_dtype, solver_config_from_mapping
 from neural_j.evaluator.validation import validate
 from neural_j.evaluator.path_bank import (
     brownian_batch_sha256,
@@ -31,7 +29,7 @@ from neural_j.trainer.checkpoint import (
     load_checkpoint,
     load_checkpoint_payload,
 )
-from neural_j.trainer.compatibility import portable_config_mapping
+from neural_j.trainer.resume import portable_config_mapping
 from neural_j.trainer.experiment import build_training_components
 from neural_j.trainer.rng import preserve_global_torch_rng
 from neural_j.trainer.run_spec import run_spec_from_mapping
@@ -163,7 +161,7 @@ def _config_for_run(
     *,
     expected_validation_paths: int,
     pde=None,
-) -> tuple[dict[str, object], ExperimentConfig, Path, Path]:
+) -> tuple[dict[str, object], SolverConfig, Path, Path]:
     config_path = run_dir / "config.json"
     raw_config = _load_json_mapping(config_path, label="run config.json")
     evaluation_mapping = copy.deepcopy(raw_config)
@@ -187,7 +185,7 @@ def _config_for_run(
             "problem_fingerprint"
         ) != problem_fingerprint(pde):
             raise ValueError("injected PDE differs from run problem.json")
-    cfg = experiment_config_from_mapping(evaluation_mapping)
+    cfg = solver_config_from_mapping(evaluation_mapping)
 
     if cfg.sampler.val_global_batch_size != expected_validation_paths:
         raise ValueError(
@@ -244,7 +242,9 @@ def _validate_checkpoint_payload(
     seen_steps: set[int],
 ) -> None:
     if payload.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
-        raise ValueError("selection requires schema-v3 checkpoints")
+        raise ValueError(
+            f"selection requires schema-v{CHECKPOINT_SCHEMA_VERSION} checkpoints"
+        )
     if payload.get("resume_fidelity") != "exact":
         raise ValueError("selection requires resume_fidelity='exact' checkpoints")
     completed_step = payload.get("completed_step")
@@ -452,7 +452,7 @@ def verify_selection_artifact(
     return selection, candidate_artifact, checkpoint
 
 
-def _fixed_validation_batch(cfg: ExperimentConfig, *, pde=None) -> BrownianBatch:
+def _fixed_validation_batch(cfg: SolverConfig, *, pde=None) -> BrownianBatch:
     dtype = resolve_dtype(cfg.runtime)
     cpu = torch.device("cpu")
     x0 = (

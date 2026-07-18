@@ -8,5 +8,8 @@ from run_experiment import main
 
 if __name__ == "__main__":
     raise SystemExit(
-        main(default_config=Path(__file__).parents[1] / "configs/paper/experiment_1.yaml")
+        main(
+            default_config=Path(__file__).parents[1]
+            / "neural_j/pde/g_brownian/experiments/paper/experiment_1.yaml"
+        )
     )

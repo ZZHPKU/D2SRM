@@ -1,0 +1,75 @@
+schema_version: 2
+defaults: configs/default.yaml
+experiment:
+  id: 1
+  name: parameterization_and_terminal_treatment_smoke
+base_config:
+  pde:
+    problem_id: g_brownian
+    d: 4
+    T: 1.0
+    x0: 0.0
+    case_file: null
+    case_seed: 20260709
+    num_modes: 2
+    phase_min_abs_sin: 0.1
+    diagonal_abs_coefficient: 0.25
+  grid:
+    N: 4
+  sampler:
+    global_batch_size: 4
+    val_global_batch_size: 8
+    train_seed: 20260721
+    val_seed: 20260731
+  model:
+    mode: space_time
+    space_time_ansatz: hard_terminal
+    hidden_layers: 2
+    width: 8
+  train:
+    steps: 2
+  validation:
+    frequency: 0
+evaluation:
+  checkpoint_frequency: 1
+  test_global_batch_size: 8
+  test_seed: 20260801
+  union_grid_N: 4
+runs:
+  - id: tl_exact
+    case_seed: 20260709
+    alpha: 0.25
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      model:
+        mode: time_layers
+        space_time_ansatz: plain
+  - id: st_plain_exact
+    case_seed: 20260709
+    alpha: 0.25
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      model:
+        mode: space_time
+        space_time_ansatz: plain
+  - id: st_network
+    case_seed: 20260709
+    alpha: 0.25
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      model:
+        mode: space_time
+        space_time_ansatz: plain
+      loss:
+        terminal_mode: network_terminal
+        lambda_E: 1.0
+        lambda_G: 1.0
+  - id: st_hard
+    case_seed: 20260709
+    alpha: 0.25
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides: {}

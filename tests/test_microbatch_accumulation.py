@@ -3,17 +3,18 @@ import copy
 import pytest
 import torch
 
-from neural_j.benchmark.g_brownian import G_BrownianBenchmark
-from neural_j.config.registry import build_model
-from neural_j.config.schema import ExperimentConfig
+from neural_j.pde.g_brownian import GBrownianPDE
+from neural_j.model.config import build_model
+from neural_j.pde.g_brownian.config import build_g_brownian_pde
+from neural_j.trainer.config import SolverConfig
+from tests.config_factory import make_config
 from neural_j.derivative_backend.func_backend import FuncDerivativeBackend
-from neural_j.driver.g_brownian import GBrownianDriver
 from neural_j.sampler.brownian import BrownianSampler
 from neural_j.trainer.loop import train_step
 
 
 def make_case(*, mode: str, terminal_mode: str):
-    cfg = ExperimentConfig()
+    cfg = make_config()
     cfg.runtime.device = "cpu"
     cfg.runtime.dtype = "float64"
     cfg.derivative.backend = "func"
@@ -32,7 +33,7 @@ def make_case(*, mode: str, terminal_mode: str):
     if terminal_mode == "network_terminal":
         cfg.loss.lambda_E = 0.7
         cfg.loss.lambda_G = 0.4
-    benchmark = G_BrownianBenchmark.from_config(
+    benchmark = build_g_brownian_pde(
         cfg.pde, device=torch.device("cpu"), dtype=torch.float64
     )
     sampler = BrownianSampler(
@@ -47,7 +48,11 @@ def make_case(*, mode: str, terminal_mode: str):
         dtype=torch.float64,
     )
     torch.manual_seed(33)
-    model = build_model(cfg, benchmark=benchmark).to(dtype=torch.float64)
+    model = build_model(
+        cfg.model,
+        pde=benchmark,
+        grid_steps=cfg.grid.N,
+    ).to(dtype=torch.float64)
     return cfg, benchmark, sampler, model, sampler.sample_train_batch()
 
 
@@ -78,10 +83,9 @@ def test_tail_microbatch_accumulation_matches_full_batch_gradients(mode, termina
     optimizer_full = torch.optim.SGD(model_full.parameters(), lr=0.0)
     optimizer_split = torch.optim.SGD(model_split.parameters(), lr=0.0)
     common = dict(
-        benchmark=benchmark,
+        pde=benchmark,
         sampler=sampler,
         backend=FuncDerivativeBackend(coordinate_chunk=1),
-        driver=GBrownianDriver(),
         batch=batch,
     )
     metrics_full = train_step(

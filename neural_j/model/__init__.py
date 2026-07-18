@@ -10,7 +10,6 @@ from neural_j.model.space_time import (
     FunctionalTerminalCondition,
     HardTerminalSpaceTimeModel,
     SpaceTimeModel,
-    normalized_time_vector,
 )
 
 __all__ = [
@@ -21,5 +20,4 @@ __all__ = [
     "ScalarMLP",
     "SpaceTimeModel",
     "canonical_activation_name",
-    "normalized_time_vector",
 ]

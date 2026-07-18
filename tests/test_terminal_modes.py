@@ -3,21 +3,12 @@ import torch
 from torch import nn
 
 from neural_j.derivative_backend.func_backend import FuncDerivativeBackend
-from neural_j.driver.base import DriverRequirements
 from neural_j.model.space_time import SpaceTimeModel
 from neural_j.residual.time_block import residual_time_block
 from neural_j.sampler.batch import BrownianBatch
 
 
-class ZeroDriver:
-    def required_channels(self):
-        return DriverRequirements(need_diag=True, need_full_grad=False)
-
-    def __call__(self, t, x, y, derivatives, benchmark):
-        return torch.zeros_like(y)
-
-
-class RecordingBenchmark:
+class RecordingPDE:
     d = 1
     T = 1.0
     x0 = torch.zeros(1, dtype=torch.float64)
@@ -31,6 +22,10 @@ class RecordingBenchmark:
 
     def source(self, t, x):
         return torch.zeros(x.shape[0], device=x.device, dtype=x.dtype)
+
+    def nonlinearity(self, t, x, y, derivatives):
+        del t, x, derivatives
+        return torch.zeros_like(y)
 
 
 class TerminalOnlySpaceTime(SpaceTimeModel):
@@ -65,22 +60,21 @@ def one_step_batch():
     )
 
 
-def test_exact_terminal_calls_only_benchmark_terminal():
+def test_exact_terminal_calls_only_pde_terminal():
     model = TerminalOnlySpaceTime()
-    benchmark = RecordingBenchmark()
+    pde = RecordingPDE()
     result = residual_time_block(
         i_start=0,
         i_end=1,
         batch=one_step_batch(),
         model=model,
-        benchmark=benchmark,
+        pde=pde,
         backend=FuncDerivativeBackend(),
-        driver=ZeroDriver(),
         terminal_mode="exact_terminal",
         training=True,
     )
 
-    assert benchmark.terminal_calls == 1
+    assert pde.terminal_calls == 1
     assert torch.allclose(result.y_next, one_step_batch().X[:, -1, 0].reshape(1, -1) + 2.0)
     gradient = torch.autograd.grad(
         result.rho.sum(), model.terminal_parameter, allow_unused=True
@@ -88,22 +82,21 @@ def test_exact_terminal_calls_only_benchmark_terminal():
     assert gradient is None or torch.allclose(gradient, torch.zeros_like(model.terminal_parameter))
 
 
-def test_network_terminal_keeps_terminal_parameter_gradient_and_skips_benchmark():
+def test_network_terminal_keeps_terminal_parameter_gradient_and_skips_pde():
     model = TerminalOnlySpaceTime()
-    benchmark = RecordingBenchmark()
+    pde = RecordingPDE()
     result = residual_time_block(
         i_start=0,
         i_end=1,
         batch=one_step_batch(),
         model=model,
-        benchmark=benchmark,
+        pde=pde,
         backend=FuncDerivativeBackend(),
-        driver=ZeroDriver(),
         terminal_mode="network_terminal",
         training=True,
     )
 
-    assert benchmark.terminal_calls == 0
+    assert pde.terminal_calls == 0
     assert torch.allclose(result.y_next, model.terminal_parameter.expand(1, 2))
     gradient = torch.autograd.grad(result.rho.sum(), model.terminal_parameter)[0]
     assert torch.allclose(gradient, torch.tensor(2.0, dtype=torch.float64))
@@ -116,9 +109,8 @@ def test_unknown_terminal_mode_fails_before_residual_is_returned():
             i_end=1,
             batch=one_step_batch(),
             model=TerminalOnlySpaceTime(),
-            benchmark=RecordingBenchmark(),
+            pde=RecordingPDE(),
             backend=FuncDerivativeBackend(),
-            driver=ZeroDriver(),
             terminal_mode="unknown",
             training=False,
         )
