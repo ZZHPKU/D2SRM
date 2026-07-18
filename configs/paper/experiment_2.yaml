@@ -1,0 +1,99 @@
+schema_version: 1
+experiment:
+  id: 2
+  name: hessian_coupling
+base_config:
+  pde:
+    benchmark: g_brownian
+    d: 100
+    T: 1.0
+    x0: 0.0
+    case_file: ../cases/alpha_0p25.json
+    case_seed: null
+    num_modes: null
+    phase_min_abs_sin: null
+    diagonal_abs_coefficient: 0.25
+  grid:
+    N: 100
+  sampler:
+    global_batch_size: 256
+    device_batch_size: null
+    val_global_batch_size: 2048
+    val_device_batch_size: null
+    train_seed: 20260721
+    val_seed: 20260731
+  model:
+    mode: space_time
+    space_time_ansatz: hard_terminal
+    time_layer_layout: batched
+    initial_layer_mode: fixed_jet
+    hidden_layers: 3
+    width: 64
+    activation: centered_softplus
+    use_batch_mixing_layers: false
+  derivative:
+    backend: func
+    driver_z_channel: none
+    driver_hessian_channel: diagonal_full
+    loss_trace_channel: diagonal_full_trace
+    coordinate_chunk: null
+    time_block_size: null
+  loss:
+    terminal_mode: exact_terminal
+    lambda_E: 0.0
+    lambda_G: 0.0
+  train:
+    optimizer: adam
+    lr: 0.001
+    lr_schedule:
+      - start_step: 2001
+        lr: 0.0003
+      - start_step: 3001
+        lr: 0.0001
+    steps: 4000
+    grad_clip: null
+  validation:
+    frequency: 0
+    include_full_hessian_final: false
+  runtime:
+    device: cuda
+    dtype: float32
+    amp: false
+    log_peak_memory: true
+  unsafe:
+    allow_elu: false
+    allow_relu: false
+evaluation:
+  checkpoint_frequency: 100
+  test_global_batch_size: 4096
+  test_seed: 20260801
+  union_grid_N: 2800
+runs:
+  - id: alpha_0p025
+    case_file: ../cases/alpha_inv_4sqrtd.json
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      pde:
+        diagonal_abs_coefficient: 0.025
+  - id: alpha_critical
+    case_file: ../cases/alpha_inv_2sqrt2d.json
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      pde:
+        diagonal_abs_coefficient: 0.035355339059327376
+  - id: alpha_0p25
+    case_file: ../cases/alpha_0p25.json
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      pde:
+        diagonal_abs_coefficient: 0.25
+  - id: alpha_0p45
+    case_file: ../cases/alpha_0p45.json
+    model_init_seed: 20260711
+    validation_seed: 20260731
+    overrides:
+      pde:
+        diagonal_abs_coefficient: 0.45

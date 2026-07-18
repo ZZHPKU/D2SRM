@@ -1,0 +1,7 @@
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+# Direct Python dependencies used to verify this public release on Python 3.12.3.
+matplotlib==3.10.8
+PyYAML==6.0.1
+pytest==9.1.1
+torch==2.11.0+cu128
