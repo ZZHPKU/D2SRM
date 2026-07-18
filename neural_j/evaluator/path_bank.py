@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from neural_j.benchmark.g_brownian import x0_tensor
+from neural_j.problem.base import initial_state_tensor
 from neural_j.sampler.batch import BrownianBatch
 
 
@@ -165,7 +165,9 @@ def load_path_bank(
         raise ValueError(f"path-bank dW shape differs from metadata: {tuple(dW.shape)} != {shape}")
     if tensor_sha256(dW) != raw.get("dW_sha256"):
         raise RuntimeError("path-bank dW hash mismatch")
-    x0 = x0_tensor(raw["x0"], shape[2], device=torch.device("cpu"), dtype=dW.dtype)
+    x0 = initial_state_tensor(
+        raw["x0"], shape[2], device=torch.device("cpu"), dtype=dW.dtype
+    )
     X = torch.empty(shape[0], shape[1] + 1, shape[2], dtype=dW.dtype)
     X[:, 0, :] = x0
     X[:, 1:, :] = x0.reshape(1, 1, shape[2]) + torch.cumsum(dW, dim=1)

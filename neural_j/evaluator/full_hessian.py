@@ -300,24 +300,26 @@ class _PreparedHardTerminalRows:
         t_points: Tensor,
         x_points: Tensor,
     ) -> None:
-        from neural_j.benchmark.g_brownian_modes import (
-            PreparedGBrownianSpatialDerivatives,
-        )
         from neural_j.model.space_time import normalized_time_vector
 
         self.model = model
         self.d = int(model.d)
         self.point_count = x_points.shape[0]
         self.like = x_points
-        prepared_terminal = model.terminal_condition.prepare_terminal_derivatives(
-            x_points.detach()
+        prepare = getattr(
+            model.terminal_condition,
+            "prepare_terminal_derivatives",
+            None,
         )
-        if not isinstance(
-            prepared_terminal, PreparedGBrownianSpatialDerivatives
-        ):
-            raise TypeError(
-                "terminal prepare must return PreparedGBrownianSpatialDerivatives"
+        if callable(prepare):
+            prepared_terminal = prepare(x_points.detach())
+        else:
+            prepared_terminal = _PreparedTerminalRowsAutograd(
+                terminal_condition=model.terminal_condition,
+                x_points=x_points,
             )
+        if not callable(getattr(prepared_terminal, "hessian_rows", None)):
+            raise TypeError("prepared terminal derivatives must define hessian_rows")
         if (
             prepared_terminal.point_count != self.point_count
             or prepared_terminal.d != self.d
@@ -358,6 +360,31 @@ class _PreparedHardTerminalRows:
             + self.beta[:, None] * network_row
         )
 
+
+class _PreparedTerminalRowsAutograd:
+    def __init__(self, *, terminal_condition, x_points: Tensor) -> None:
+        self.terminal_condition = terminal_condition
+        self.x_points = x_points.detach()
+        self.point_count = int(x_points.shape[0])
+        self.d = int(x_points.shape[1])
+
+    def hessian_rows(self, row_ids: Tensor) -> Tensor:
+        rows: list[Tensor] = []
+
+        def phi(x_one: Tensor) -> Tensor:
+            return self.terminal_condition.terminal_value(
+                x_one.unsqueeze(0)
+            ).reshape(())
+
+        grad_phi = grad(phi)
+        for row_id in row_ids.tolist():
+            def component(x_one: Tensor) -> Tensor:
+                return grad_phi(x_one)[row_id]
+
+            rows.append(vmap(grad(component))(self.x_points))
+        if not rows:
+            return self.x_points.new_empty((self.point_count, 0, self.d))
+        return torch.stack(rows, dim=1)
 
 class HardTerminalSpaceTimeHessianRowProvider:
     def __init__(self, model) -> None:
@@ -795,7 +822,9 @@ def _upper_triangle_weighted_square_sum(values: Tensor) -> Tensor:
 def accumulate_full_hessian_for_batch(
     *,
     model,
-    benchmark,
+    pde=None,
+    oracle=None,
+    benchmark=None,
     batch: BrownianBatch,
     accumulator: FullHessianAccumulator,
     cfg=None,
@@ -805,6 +834,13 @@ def accumulate_full_hessian_for_batch(
     """Accumulate full Frobenius statistics for one already sampled batch."""
     from neural_j.residual.terminal_mode import validate_terminal_model_contract
 
+    if pde is None:
+        pde = benchmark
+        if oracle is None:
+            oracle = benchmark
+    if pde is None or oracle is None:
+        raise TypeError("full-Hessian error accumulation requires a PDE and oracle")
+
     terminal_mode = (
         getattr(getattr(cfg, "loss", None), "terminal_mode", "exact_terminal")
         if cfg is not None
@@ -812,25 +848,27 @@ def accumulate_full_hessian_for_batch(
     )
     validate_terminal_model_contract(
         model=model,
-        benchmark=benchmark,
+        benchmark=pde,
         terminal_mode=terminal_mode,
     )
-    if int(benchmark.d) != batch.d:
-        raise ValueError("benchmark and BrownianBatch dimensions differ")
+    if int(pde.d) != batch.d or int(oracle.d) != batch.d:
+        raise ValueError("PDE, oracle, and BrownianBatch dimensions differ")
     prediction = (
         prediction_hessian_row_provider(model)
         if prediction_provider is None
         else prediction_provider
     )
     exact = (
-        ExactHessianRowProvider(benchmark)
+        ExactHessianRowProvider(oracle)
         if exact_provider is None
         else exact_provider
     )
     if hasattr(prediction, "model") and prediction.model is not model:
         raise ValueError("prediction Hessian provider is bound to a different model")
-    if hasattr(exact, "benchmark") and exact.benchmark is not benchmark:
-        raise ValueError("exact Hessian provider is bound to a different benchmark")
+    if hasattr(exact, "benchmark") and exact.benchmark is not oracle:
+        raise ValueError(
+            "exact Hessian provider is bound to a different benchmark/oracle"
+        )
     if int(prediction.d) != batch.d or int(exact.d) != batch.d:
         raise ValueError("Hessian row provider and BrownianBatch dimensions differ")
 

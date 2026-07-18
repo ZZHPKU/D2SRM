@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 
-from neural_j.benchmark.g_brownian import x0_tensor
+from neural_j.problem.base import initial_state_tensor
 from neural_j.config.batch_sizes import effective_train_batch_sizes
 from neural_j.config.load import experiment_config_from_mapping
 from neural_j.config.validate import resolve_dtype
@@ -29,7 +29,7 @@ HELD_OUT_TEST_SCHEMA_VERSION = 1
 
 
 def _validate_path_bank_x0(cfg, batch) -> None:
-    expected = x0_tensor(
+    expected = initial_state_tensor(
         cfg.pde.x0,
         cfg.pde.d,
         device=torch.device("cpu"),
@@ -204,6 +204,7 @@ def evaluate_selected_checkpoint_on_test_bank(
             model=components["model"],
             cfg=cfg,
             map_location="cpu",
+            pde=components["pde"],
         )
         if payload.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
             raise ValueError("held-out test requires a schema-v3 checkpoint")
@@ -217,10 +218,10 @@ def evaluate_selected_checkpoint_on_test_bank(
         raw_metrics = validate(
             cfg=evaluation_cfg,
             model=components["model"],
-            benchmark=components["benchmark"],
+            pde=components["pde"],
+            oracle=components["oracle"],
             sampler=components["sampler"],
             backend=components["backend"],
-            driver=components["driver"],
             kind="periodic",
             batch=batch,
         )

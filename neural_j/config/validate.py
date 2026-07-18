@@ -11,6 +11,7 @@ from neural_j.config.batch_sizes import (
 )
 from neural_j.config.schema import ExperimentConfig, LearningRateChange, RuntimeConfig
 from neural_j.model.mlp import canonical_activation_name
+from neural_j.problem.base import problem_fingerprint, validate_parabolic_pde
 
 
 def resolve_device(cfg: RuntimeConfig) -> torch.device:
@@ -33,7 +34,7 @@ def resolve_dtype(cfg: RuntimeConfig) -> torch.dtype:
     raise ValueError(f"Unsupported runtime.dtype: {cfg.dtype}")
 
 
-def validate_config(cfg: ExperimentConfig) -> None:
+def validate_config(cfg: ExperimentConfig, *, pde=None) -> None:
     if cfg.grid.N <= 0:
         raise ValueError("grid.N must be positive")
     if cfg.pde.d <= 0:
@@ -45,42 +46,47 @@ def validate_config(cfg: ExperimentConfig) -> None:
         or cfg.pde.T <= 0
     ):
         raise ValueError("pde.T must be finite and positive")
-    if (
-        isinstance(cfg.pde.diagonal_abs_coefficient, bool)
-        or not isinstance(cfg.pde.diagonal_abs_coefficient, (int, float))
-        or not math.isfinite(cfg.pde.diagonal_abs_coefficient)
-    ) or not (
-        0.0 <= cfg.pde.diagonal_abs_coefficient < 0.5
-    ):
-        raise ValueError(
-            "pde.diagonal_abs_coefficient must be finite and satisfy 0 <= value < 0.5"
-        )
-    if cfg.pde.case_file is None:
-        if cfg.pde.case_seed is None:
-            raise ValueError("pde.case_seed must be non-null when pde.case_file is null")
-        if cfg.pde.num_modes is None or cfg.pde.num_modes <= 0:
-            raise ValueError(
-                "pde.num_modes must be positive when pde.case_file is null"
-            )
-        if cfg.pde.phase_min_abs_sin is None or not (
-            0.0 <= cfg.pde.phase_min_abs_sin < 1.0
+    if pde is None:
+        if (
+            isinstance(cfg.pde.diagonal_abs_coefficient, bool)
+            or not isinstance(cfg.pde.diagonal_abs_coefficient, (int, float))
+            or not math.isfinite(cfg.pde.diagonal_abs_coefficient)
+        ) or not (
+            0.0 <= cfg.pde.diagonal_abs_coefficient < 0.5
         ):
             raise ValueError(
-                "pde.phase_min_abs_sin must satisfy 0 <= value < 1 "
-                "when pde.case_file is null"
+                "pde.diagonal_abs_coefficient must be finite and satisfy 0 <= value < 0.5"
             )
-    else:
-        generation_fields = {
-            "pde.case_seed": cfg.pde.case_seed,
-            "pde.num_modes": cfg.pde.num_modes,
-            "pde.phase_min_abs_sin": cfg.pde.phase_min_abs_sin,
-        }
-        provided = [name for name, value in generation_fields.items() if value is not None]
-        if provided:
-            raise ValueError(
-                "case generation fields must be null when pde.case_file is set: "
-                + ", ".join(provided)
-            )
+        if cfg.pde.case_file is None:
+            if cfg.pde.case_seed is None:
+                raise ValueError(
+                    "pde.case_seed must be non-null when pde.case_file is null"
+                )
+            if cfg.pde.num_modes is None or cfg.pde.num_modes <= 0:
+                raise ValueError(
+                    "pde.num_modes must be positive when pde.case_file is null"
+                )
+            if cfg.pde.phase_min_abs_sin is None or not (
+                0.0 <= cfg.pde.phase_min_abs_sin < 1.0
+            ):
+                raise ValueError(
+                    "pde.phase_min_abs_sin must satisfy 0 <= value < 1 "
+                    "when pde.case_file is null"
+                )
+        else:
+            generation_fields = {
+                "pde.case_seed": cfg.pde.case_seed,
+                "pde.num_modes": cfg.pde.num_modes,
+                "pde.phase_min_abs_sin": cfg.pde.phase_min_abs_sin,
+            }
+            provided = [
+                name for name, value in generation_fields.items() if value is not None
+            ]
+            if provided:
+                raise ValueError(
+                    "case generation fields must be null when pde.case_file is set: "
+                    + ", ".join(provided)
+                )
     effective_train_batch_sizes(cfg)
     effective_val_batch_sizes(cfg)
     if cfg.sampler.train_seed == cfg.sampler.val_seed:
@@ -169,7 +175,24 @@ def validate_config(cfg: ExperimentConfig) -> None:
 
     resolve_device(cfg.runtime)
     resolve_dtype(cfg.runtime)
-    if cfg.pde.benchmark == "g_brownian":
+    if pde is not None:
+        validate_parabolic_pde(pde)
+        if pde.d != cfg.pde.d or float(pde.T) != float(cfg.pde.T):
+            raise ValueError("ParabolicPDE d and T must match the experiment config")
+        configured_x0 = (
+            torch.tensor(cfg.pde.x0, dtype=pde.x0.dtype, device=pde.x0.device)
+            if isinstance(cfg.pde.x0, list)
+            else torch.full_like(pde.x0, float(cfg.pde.x0))
+        )
+        if not torch.equal(pde.x0, configured_x0):
+            raise ValueError("ParabolicPDE x0 must match the experiment config")
+        device = resolve_device(cfg.runtime)
+        dtype = resolve_dtype(cfg.runtime)
+        if pde.x0.device != device or pde.x0.dtype != dtype:
+            raise ValueError(
+                "ParabolicPDE x0 must use the configured runtime device and dtype"
+            )
+    elif cfg.pde.benchmark == "g_brownian":
         if cfg.derivative.driver_hessian_channel != "diagonal_full":
             raise ValueError(
                 "G-Brownian driver depends on sum_k |Gamma_kk|; "
@@ -230,10 +253,15 @@ def validate_config(cfg: ExperimentConfig) -> None:
         raise ValueError("pde.x0 must contain only finite real values")
 
 
-def runtime_log_fields(cfg: ExperimentConfig, device: torch.device) -> dict[str, object]:
+def runtime_log_fields(
+    cfg: ExperimentConfig,
+    device: torch.device,
+    *,
+    pde=None,
+) -> dict[str, object]:
     train_global, train_device = effective_train_batch_sizes(cfg)
     val_global, val_device = effective_val_batch_sizes(cfg)
-    return {
+    fields = {
         "config/device_requested": cfg.runtime.device,
         "config/device_resolved": device.type,
         "config/cuda_available": torch.cuda.is_available(),
@@ -269,8 +297,6 @@ def runtime_log_fields(cfg: ExperimentConfig, device: torch.device) -> dict[str,
             for change in cfg.train.lr_schedule
         ],
         "config/derivative_backend": cfg.derivative.backend,
-        "config/driver_hessian_channel": cfg.derivative.driver_hessian_channel,
-        "config/driver_z_channel": cfg.derivative.driver_z_channel,
         "config/loss_trace_channel": cfg.derivative.loss_trace_channel,
         "config/amp": cfg.runtime.amp,
         "config/log_peak_memory": cfg.runtime.log_peak_memory,
@@ -279,10 +305,35 @@ def runtime_log_fields(cfg: ExperimentConfig, device: torch.device) -> dict[str,
         "config/unsafe_allow_relu": cfg.unsafe.allow_relu,
         "config/seed_train": cfg.sampler.train_seed,
         "config/seed_val": cfg.sampler.val_seed,
-        "config/case_file": cfg.pde.case_file,
-        "config/case_seed": cfg.pde.case_seed,
-        "config/case_num_modes": cfg.pde.num_modes,
-        "config/case_phase_min_abs_sin": cfg.pde.phase_min_abs_sin,
-        "config/diagonal_abs_coefficient": cfg.pde.diagonal_abs_coefficient,
         "config/pid": os.getpid(),
     }
+    if pde is None or getattr(pde, "problem_id", None) == "g_brownian":
+        fields.update(
+            {
+                "config/driver_hessian_channel": (
+                    cfg.derivative.driver_hessian_channel
+                ),
+                "config/driver_z_channel": cfg.derivative.driver_z_channel,
+                "config/case_file": cfg.pde.case_file,
+                "config/case_seed": cfg.pde.case_seed,
+                "config/case_num_modes": cfg.pde.num_modes,
+                "config/case_phase_min_abs_sin": cfg.pde.phase_min_abs_sin,
+                "config/diagonal_abs_coefficient": (
+                    cfg.pde.diagonal_abs_coefficient
+                ),
+            }
+        )
+    if pde is not None:
+        fields.update(
+            {
+                "config/problem_id": pde.problem_id,
+                "config/problem_fingerprint": problem_fingerprint(pde),
+                "config/effective_driver_gradient": (
+                    pde.derivative_requirements.gradient
+                ),
+                "config/effective_driver_hessian_channel": (
+                    pde.derivative_requirements.hessian.value
+                ),
+            }
+        )
+    return fields

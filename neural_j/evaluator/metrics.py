@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from neural_j.benchmark.base import PDEBenchmark
+from neural_j.problem.base import ParabolicPDE, SolutionOracle
 from neural_j.evaluator.full_hessian import HessianRowProvider, prepare_hessian_rows
 from neural_j.model.batched_time_layers import BatchedTimeLayerModel
 from neural_j.model.space_time import SpaceTimeModel
@@ -18,15 +18,23 @@ from neural_j.sampler.batch import BrownianBatch
 def left_endpoint_error_tensors(
     *,
     model,
-    benchmark: PDEBenchmark,
+    pde: ParabolicPDE | None = None,
+    oracle: SolutionOracle | None = None,
+    benchmark: ParabolicPDE | None = None,
     batch: BrownianBatch,
     block0: TimeBlockResidualResult,
     full_hessian_row_provider: HessianRowProvider | None = None,
     terminal_mode: str = "exact_terminal",
 ) -> dict[str, torch.Tensor]:
+    if pde is None:
+        pde = benchmark
+        if oracle is None:
+            oracle = benchmark
+    if pde is None or oracle is None:
+        raise TypeError("left-endpoint error metrics require a PDE and SolutionOracle")
     validate_terminal_model_contract(
         model=model,
-        benchmark=benchmark,
+        benchmark=pde,
         terminal_mode=terminal_mode,
     )
     if full_hessian_row_provider is not None:
@@ -59,16 +67,24 @@ def left_endpoint_error_tensors(
         y0, z0, A0 = model.initial_params()
         pred_y = y0.expand(batch.batch_size)
         pred_z = z0.reshape(1, -1).expand(batch.batch_size, -1)
-        pred_diag = torch.diagonal(A0).reshape(1, -1).expand(batch.batch_size, -1)
+        pred_diag = (
+            None
+            if block0.derivatives.diag_hessian is None
+            else torch.diagonal(A0).reshape(1, -1).expand(batch.batch_size, -1)
+        )
     elif isinstance(model, (BatchedTimeLayerModel, SpaceTimeModel)):
         pred_y = block0.derivatives.y[0]
         pred_z = block0.derivatives.grad_x[0]
-        pred_diag = block0.derivatives.diag_hessian[0]
+        pred_diag = (
+            None
+            if block0.derivatives.diag_hessian is None
+            else block0.derivatives.diag_hessian[0]
+        )
     else:
         raise TypeError(f"unsupported model type for left-endpoint metrics: {type(model)!r}")
 
     prepared_exact = prepare_exact_derivatives_if_supported(
-        benchmark,
+        oracle,
         t0_points,
         x0_points,
     )
@@ -78,14 +94,14 @@ def left_endpoint_error_tensors(
         exact_diag = prepared_exact.hessian_diagonal()
         exact_prefix = "prepared exact"
     else:
-        exact_y = benchmark.exact_u(t0_points, x0_points)
-        exact_z = benchmark.exact_grad_u(t0_points, x0_points)
-        exact_diag_api = getattr(benchmark, "exact_hessian_diag", None)
+        exact_y = oracle.exact_u(t0_points, x0_points)
+        exact_z = oracle.exact_grad_u(t0_points, x0_points)
+        exact_diag_api = getattr(oracle, "exact_hessian_diag", None)
         if callable(exact_diag_api):
             exact_diag = exact_diag_api(t0_points, x0_points)
         else:
             exact_diag = torch.diagonal(
-                benchmark.exact_hessian_u(t0_points, x0_points),
+                oracle.exact_hessian_u(t0_points, x0_points),
                 dim1=-2,
                 dim2=-1,
             )
@@ -113,10 +129,11 @@ def left_endpoint_error_tensors(
     result = {
         "val/y0_error": torch.sqrt((pred_y - exact_y).pow(2).sum() / point_count),
         "val/z0_error": torch.sqrt((pred_z - exact_z).pow(2).sum() / point_count),
-        "val/Gamma0_diag_error": torch.sqrt(
-            (pred_diag - exact_diag).pow(2).sum() / point_count
-        ),
     }
+    if pred_diag is not None:
+        result["val/Gamma0_diag_error"] = torch.sqrt(
+            (pred_diag - exact_diag).pow(2).sum() / point_count
+        )
     if full_hessian_row_provider is not None:
         point_layer_ids = torch.zeros(
             point_count, device=x0_points.device, dtype=torch.long
@@ -129,7 +146,7 @@ def left_endpoint_error_tensors(
             name="left-endpoint prediction provider",
         )
         full_error_sq = x0_points.new_zeros(())
-        exact_rows_api = getattr(benchmark, "exact_hessian_rows", None)
+        exact_rows_api = getattr(oracle, "exact_hessian_rows", None)
         if prepared_exact is None and not callable(exact_rows_api):
             raise TypeError("full Gamma0_error requires benchmark.exact_hessian_rows")
         for row_id in range(batch.d):

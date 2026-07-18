@@ -86,6 +86,7 @@ def _evaluate_batch(
                 model=components["model"],
                 cfg=cfg,
                 map_location="cpu",
+                pde=components["pde"],
             )
             if payload.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
                 raise ValueError(
@@ -101,10 +102,10 @@ def _evaluate_batch(
             raw_metrics = validate(
                 cfg=evaluation_cfg,
                 model=components["model"],
-                benchmark=components["benchmark"],
+                pde=components["pde"],
+                oracle=components["oracle"],
                 sampler=components["sampler"],
                 backend=components["backend"],
-                driver=components["driver"],
                 kind="final",
                 batch=batch,
             )

@@ -5,6 +5,7 @@ from torch import Tensor, nn
 
 from neural_j.model.mlp import ScalarMLP, canonical_activation_name
 from neural_j.time_normalization import normalized_time_vector
+from neural_j.problem.base import problem_fingerprint
 
 
 class SpaceTimeModel(nn.Module):
@@ -37,6 +38,21 @@ class SpaceTimeModel(nn.Module):
         return self.network_value_at(t, x)
 
 
+class FunctionalTerminalCondition(nn.Module):
+    """Generic hard-terminal adapter with torch.func derivative fallback."""
+
+    def __init__(self, pde) -> None:
+        super().__init__()
+        self.d = int(pde.d)
+        self.T = float(pde.T)
+        self.problem_fingerprint = problem_fingerprint(pde)
+        self.case_fingerprint = self.problem_fingerprint
+        object.__setattr__(self, "_pde", pde)
+
+    def terminal_value(self, x: Tensor) -> Tensor:
+        return self._pde.terminal(x)
+
+
 class HardTerminalSpaceTimeModel(SpaceTimeModel):
     ansatz = "hard_terminal"
 
@@ -58,7 +74,13 @@ class HardTerminalSpaceTimeModel(SpaceTimeModel):
         self.T = float(T)
         self.terminal_condition = terminal_condition
         self._validate_construction_contract()
-        self.case_fingerprint = str(terminal_condition.case_fingerprint)
+        fingerprint = getattr(
+            terminal_condition,
+            "problem_fingerprint",
+            getattr(terminal_condition, "case_fingerprint", None),
+        )
+        self.problem_fingerprint = str(fingerprint)
+        self.case_fingerprint = self.problem_fingerprint
 
     def _validate_construction_contract(self) -> None:
         if self.T <= 0:
@@ -69,9 +91,13 @@ class HardTerminalSpaceTimeModel(SpaceTimeModel):
             raise ValueError("terminal condition d must match model d")
         if getattr(self.terminal_condition, "T", None) != self.T:
             raise ValueError("terminal condition T must match model T")
-        fingerprint = getattr(self.terminal_condition, "case_fingerprint", None)
+        fingerprint = getattr(
+            self.terminal_condition,
+            "problem_fingerprint",
+            getattr(self.terminal_condition, "case_fingerprint", None),
+        )
         if not isinstance(fingerprint, str) or not fingerprint:
-            raise ValueError("terminal condition must provide a case fingerprint")
+            raise ValueError("terminal condition must provide a problem fingerprint")
 
         parameters = tuple(self.net.parameters())
         if not parameters:
@@ -83,12 +109,13 @@ class HardTerminalSpaceTimeModel(SpaceTimeModel):
             for parameter in parameters
         ):
             raise ValueError("free network parameters must share a device and dtype")
-        terminal_buffers = tuple(self.terminal_condition.buffers())
-        if not terminal_buffers:
-            raise ValueError("terminal condition must provide case buffers")
+        terminal_tensors = (
+            tuple(self.terminal_condition.parameters())
+            + tuple(self.terminal_condition.buffers())
+        )
         if any(
             value.device != network_device or value.dtype != network_dtype
-            for value in terminal_buffers
+            for value in terminal_tensors
         ):
             raise ValueError(
                 "free network and terminal condition must share a device and dtype"

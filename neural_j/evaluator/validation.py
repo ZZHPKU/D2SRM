@@ -122,6 +122,9 @@ def _detached_block0(result: TimeBlockResidualResult) -> TimeBlockResidualResult
     def snapshot(tensor: torch.Tensor) -> torch.Tensor:
         return tensor[:1].detach().clone()
 
+    def snapshot_optional(tensor: torch.Tensor | None) -> torch.Tensor | None:
+        return None if tensor is None else snapshot(tensor)
+
     return TimeBlockResidualResult(
         residual_ids=snapshot(result.residual_ids),
         derivatives=TimeBlockDerivativeBundle(
@@ -129,8 +132,9 @@ def _detached_block0(result: TimeBlockResidualResult) -> TimeBlockResidualResult
             grad_x=snapshot(derivatives.grad_x),
             d1_delta=snapshot(derivatives.d1_delta),
             d2_delta=snapshot(derivatives.d2_delta),
-            diag_hessian=snapshot(derivatives.diag_hessian),
+            diag_hessian=snapshot_optional(derivatives.diag_hessian),
             trace=snapshot(derivatives.trace),
+            full_hessian=snapshot_optional(derivatives.full_hessian),
         ),
         y_next=snapshot(result.y_next),
         f_hat=snapshot(result.f_hat),
@@ -142,24 +146,34 @@ def validate(
     *,
     cfg: ExperimentConfig,
     model,
-    benchmark,
+    pde=None,
+    oracle=None,
+    benchmark=None,
     sampler,
     backend,
-    driver,
+    driver=None,
     kind: ValidationKind = "periodic",
     batch: BrownianBatch | None = None,
 ) -> dict[str, object]:
+    if pde is None:
+        pde = benchmark
+        if oracle is None:
+            oracle = benchmark
+    if pde is None:
+        raise TypeError("validate requires a ParabolicPDE")
     if kind not in _VALIDATION_KINDS:
         raise ValueError(f"unsupported validation kind: {kind}")
     validate_terminal_model_contract(
         model=model,
-        benchmark=benchmark,
+        benchmark=pde,
         terminal_mode=cfg.loss.terminal_mode,
     )
     include_full_hessian = (
         kind in {"final", "diagnostic"}
         and cfg.validation.include_full_hessian_final
     )
+    if include_full_hessian and oracle is None:
+        raise ValueError("full-Hessian error validation requires a SolutionOracle")
     val_global, val_device = effective_val_batch_sizes(cfg)
     model_parameter = next(model.parameters(), None)
     if model_parameter is None:
@@ -216,12 +230,11 @@ def validate(
                 if rho_square_sum is None:
                     zero = sub.X.new_zeros(())
                     rho_square_sum = zero.clone()
-                    u_sq = zero.clone()
-                    u_ref_sq = zero.clone()
-                    grad_sq = zero.clone()
-                    grad_ref_sq = zero.clone()
-                    hess_diag_sq = zero.clone()
-                    hess_diag_ref_sq = zero.clone()
+                    if oracle is not None:
+                        u_sq = zero.clone()
+                        u_ref_sq = zero.clone()
+                        grad_sq = zero.clone()
+                        grad_ref_sq = zero.clone()
                     terminal_value_loss = zero.clone()
                     terminal_grad_loss = zero.clone()
                     terminal_weighted_loss = zero.clone()
@@ -236,7 +249,7 @@ def validate(
                             i_end=i_end,
                             batch=sub,
                             model=model,
-                            benchmark=benchmark,
+                            pde=pde,
                             backend=backend,
                             driver=driver,
                             terminal_mode=cfg.loss.terminal_mode,
@@ -257,43 +270,49 @@ def validate(
                         .reshape(L * B)
                     )
                     x_flat = x_block.reshape(L * B, sub.d)
-                    u_ref_flat, grad_ref_flat, diag_ref_flat = _exact_reference_channels(
-                        benchmark,
-                        t_flat,
-                        x_flat,
-                    )
-                    u_ref = u_ref_flat.reshape(L, B)
-                    grad_ref = grad_ref_flat.reshape(L, B, sub.d)
-                    diag_ref = diag_ref_flat.reshape(L, B, sub.d)
-                    u_sq = u_sq + (result.derivatives.y.detach() - u_ref).pow(2).sum()
-                    u_ref_sq = u_ref_sq + u_ref.pow(2).sum()
-                    grad_sq = grad_sq + (
-                        result.derivatives.grad_x.detach() - grad_ref
-                    ).pow(2).sum()
-                    grad_ref_sq = grad_ref_sq + grad_ref.pow(2).sum()
-                    hess_diag_sq = hess_diag_sq + (
-                        result.derivatives.diag_hessian.detach() - diag_ref
-                    ).pow(2).sum()
-                    hess_diag_ref_sq = hess_diag_ref_sq + diag_ref.pow(2).sum()
                     count_points += L * B
-                    del (
-                        result,
-                        x_block,
-                        x_flat,
-                        u_ref_flat,
-                        grad_ref_flat,
-                        diag_ref_flat,
-                        u_ref,
-                        grad_ref,
-                        diag_ref,
-                    )
+                    if oracle is not None:
+                        u_ref_flat, grad_ref_flat, diag_ref_flat = _exact_reference_channels(
+                            oracle,
+                            t_flat,
+                            x_flat,
+                        )
+                        u_ref = u_ref_flat.reshape(L, B)
+                        grad_ref = grad_ref_flat.reshape(L, B, sub.d)
+                        u_sq = u_sq + (
+                            result.derivatives.y.detach() - u_ref
+                        ).pow(2).sum()
+                        u_ref_sq = u_ref_sq + u_ref.pow(2).sum()
+                        grad_sq = grad_sq + (
+                            result.derivatives.grad_x.detach() - grad_ref
+                        ).pow(2).sum()
+                        grad_ref_sq = grad_ref_sq + grad_ref.pow(2).sum()
+                        if result.derivatives.diag_hessian is not None:
+                            diag_ref = diag_ref_flat.reshape(L, B, sub.d)
+                            if hess_diag_sq is None:
+                                hess_diag_sq = zero.clone()
+                                hess_diag_ref_sq = zero.clone()
+                            hess_diag_sq = hess_diag_sq + (
+                                result.derivatives.diag_hessian.detach() - diag_ref
+                            ).pow(2).sum()
+                            hess_diag_ref_sq = (
+                                hess_diag_ref_sq + diag_ref.pow(2).sum()
+                            )
+                        del (
+                            u_ref_flat,
+                            grad_ref_flat,
+                            diag_ref_flat,
+                            u_ref,
+                            grad_ref,
+                        )
+                    del result, x_block, x_flat
 
                 if block0 is None:
                     raise RuntimeError("validation time-block schedule did not include residual id 0")
                 with profiler.region("terminal"):
                     term = terminal_loss(
                         model=model,
-                        benchmark=benchmark,
+                        benchmark=pde,
                         batch=sub,
                         terminal_mode=cfg.loss.terminal_mode,
                         lambda_E=cfg.loss.lambda_E,
@@ -306,21 +325,25 @@ def validate(
                 terminal_weighted_loss = terminal_weighted_loss + term.loss.detach()
                 del term
 
-                left_metrics = left_endpoint_error_tensors(
-                    model=model,
-                    benchmark=benchmark,
-                    batch=sub,
-                    block0=block0,
-                    full_hessian_row_provider=None,
-                    terminal_mode=cfg.loss.terminal_mode,
-                )
+                left_metrics = {}
+                if oracle is not None:
+                    left_metrics = left_endpoint_error_tensors(
+                        model=model,
+                        pde=pde,
+                        oracle=oracle,
+                        batch=sub,
+                        block0=block0,
+                        full_hessian_row_provider=None,
+                        terminal_mode=cfg.loss.terminal_mode,
+                    )
                 if include_full_hessian:
                     peak_tracker.capture_segment(reset=True)
                     with profiler.region("full_hessian"):
                         accumulate_full_hessian_for_batch(
                             cfg=cfg,
                             model=model,
-                            benchmark=benchmark,
+                            pde=pde,
+                            oracle=oracle,
                             batch=sub,
                             accumulator=full_accumulator,
                             prediction_provider=full_provider,
@@ -347,15 +370,31 @@ def validate(
             "val/terminal_grad_loss_unweighted": terminal_grad_loss,
             "val/terminal_loss_weighted": terminal_weighted_loss,
             "val/total_loss": process_loss + terminal_weighted_loss,
-            "val/RMSE_u": torch.sqrt(u_sq / count_points),
-            "val/RelRMSE_u": torch.sqrt(u_sq / (u_ref_sq + eps2_count)),
-            "val/RMSE_grad": torch.sqrt(grad_sq / count_points),
-            "val/RelRMSE_grad": torch.sqrt(grad_sq / (grad_ref_sq + eps2_count)),
-            "val/RMSE_hessian_diag": torch.sqrt(hess_diag_sq / count_points),
-            "val/RelRMSE_hessian_diag": torch.sqrt(
-                hess_diag_sq / (hess_diag_ref_sq + eps2_count)
-            ),
         }
+        if oracle is not None:
+            metric_tensors.update(
+                {
+                    "val/RMSE_u": torch.sqrt(u_sq / count_points),
+                    "val/RelRMSE_u": torch.sqrt(
+                        u_sq / (u_ref_sq + eps2_count)
+                    ),
+                    "val/RMSE_grad": torch.sqrt(grad_sq / count_points),
+                    "val/RelRMSE_grad": torch.sqrt(
+                        grad_sq / (grad_ref_sq + eps2_count)
+                    ),
+                }
+            )
+            if hess_diag_sq is not None:
+                metric_tensors.update(
+                    {
+                        "val/RMSE_hessian_diag": torch.sqrt(
+                            hess_diag_sq / count_points
+                        ),
+                        "val/RelRMSE_hessian_diag": torch.sqrt(
+                            hess_diag_sq / (hess_diag_ref_sq + eps2_count)
+                        ),
+                    }
+                )
         for key, weighted_sq in left_endpoint_weighted_sq.items():
             metric_tensors[key] = torch.sqrt(weighted_sq / val_global)
         if include_full_hessian:

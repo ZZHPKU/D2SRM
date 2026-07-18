@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from torch import Tensor
 
-from neural_j.benchmark.base import PDEBenchmark
 from neural_j.derivative_backend.outputs import DerivativeBundle
 from neural_j.driver.base import DriverRequirements
+from neural_j.problem.base import ParabolicPDE
 
 
 class GBrownianDriver:
@@ -17,7 +17,7 @@ class GBrownianDriver:
         x: Tensor,
         y: Tensor,
         derivatives: DerivativeBundle,
-        benchmark: PDEBenchmark,
+        benchmark: ParabolicPDE,
     ) -> Tensor:
         if derivatives.diag_hessian is None:
             raise RuntimeError("G-Brownian driver requires full Hessian diagonal")

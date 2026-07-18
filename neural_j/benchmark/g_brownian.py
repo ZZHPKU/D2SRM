@@ -16,17 +16,26 @@ from neural_j.benchmark.g_brownian_modes import (
     g_brownian_mode_coefficients,
 )
 from neural_j.time_normalization import normalized_time_vector
+from neural_j.derivative_backend.outputs import DerivativeBundle
+from neural_j.problem.base import (
+    DerivativeRequirements,
+    HessianChannel,
+    initial_state_tensor,
+)
 
 
 def x0_tensor(x0: list[float] | float, d: int, *, device: torch.device, dtype: torch.dtype) -> Tensor:
-    if isinstance(x0, list):
-        if len(x0) != d:
-            raise ValueError("x0 list length must equal d")
-        return torch.tensor(x0, device=device, dtype=dtype)
-    return torch.full((d,), float(x0), device=device, dtype=dtype)
+    """Compatibility alias for the original paper-facing helper."""
+
+    return initial_state_tensor(x0, d, device=device, dtype=dtype)
 
 
-class G_BrownianBenchmark:
+class GBrownianPDE:
+    problem_id = "g_brownian"
+    derivative_requirements = DerivativeRequirements(
+        gradient=False,
+        hessian=HessianChannel.DIAGONAL,
+    )
     required_hessian_channel = "diagonal_full"
     requires_trace_only = False
     requires_full_gradient = False
@@ -66,10 +75,17 @@ class G_BrownianBenchmark:
             )
         self.diagonal_abs_coefficient = case.diagonal_abs_coefficient
         self.case_fingerprint = case.fingerprint
+        self.problem_fingerprint = case.fingerprint
         self._w_square = self.case.w.square()
 
     @classmethod
-    def from_config(cls, cfg: PDEConfig, *, device: torch.device, dtype: torch.dtype) -> "G_BrownianBenchmark":
+    def from_config(
+        cls,
+        cfg: PDEConfig,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> "GBrownianPDE":
         if cfg.case_file is None:
             case = generate_g_brownian_case(
                 d=cfg.d,
@@ -137,6 +153,25 @@ class G_BrownianBenchmark:
     def source(self, t: Tensor | float, x: Tensor) -> Tensor:
         return self.prepare_exact_derivatives(t, x.detach()).source().detach()
 
+    def nonlinearity(
+        self,
+        t: Tensor | float,
+        x: Tensor,
+        y: Tensor,
+        derivatives: DerivativeBundle,
+    ) -> Tensor:
+        del y
+        if derivatives.diag_hessian is None:
+            raise RuntimeError("G-Brownian nonlinearity requires the Hessian diagonal")
+        return (
+            self.diagonal_abs_coefficient
+            * derivatives.diag_hessian.abs().sum(dim=-1)
+            - self.source(t, x.detach())
+        )
+
+    def fingerprint(self) -> str:
+        return self.problem_fingerprint
+
     def terminal(self, x: Tensor) -> Tensor:
         return self.prepare_exact_derivatives(self.T, x.detach()).value().detach()
 
@@ -165,6 +200,7 @@ class GBrownianTerminalCondition(nn.Module):
         if case.d != self.d:
             raise ValueError("case dimension must match terminal condition d")
         self.case_fingerprint = case.fingerprint
+        self.problem_fingerprint = case.fingerprint
         self.register_buffer("w", case.w.detach().clone(), persistent=False)
         self.register_buffer("b", case.b.detach().clone(), persistent=False)
         self.register_buffer("v", case.v.detach().clone(), persistent=False)
@@ -212,3 +248,38 @@ class GBrownianTerminalCondition(nn.Module):
             w=self.w,
             w_square=self.w_square,
         )
+
+
+class GBrownianSolutionOracle:
+    """Exact manufactured solution, separated from the solver PDE contract."""
+
+    def __init__(self, problem: GBrownianPDE) -> None:
+        if not isinstance(problem, GBrownianPDE):
+            raise TypeError("problem must be a GBrownianPDE")
+        self._problem = problem
+        self.d = problem.d
+        self.T = problem.T
+        self.problem_fingerprint = problem.problem_fingerprint
+
+    def prepare_exact_derivatives(self, t: Tensor | float, x: Tensor):
+        return self._problem.prepare_exact_derivatives(t, x)
+
+    def exact_u(self, t: Tensor | float, x: Tensor) -> Tensor:
+        return self._problem.exact_u(t, x)
+
+    def exact_grad_u(self, t: Tensor | float, x: Tensor) -> Tensor:
+        return self._problem.exact_grad_u(t, x)
+
+    def exact_hessian_u(self, t: Tensor | float, x: Tensor) -> Tensor:
+        return self._problem.exact_hessian_u(t, x)
+
+    def exact_hessian_rows(
+        self, t: Tensor | float, x: Tensor, row_ids: Tensor
+    ) -> Tensor:
+        return self._problem.exact_hessian_rows(t, x, row_ids)
+
+    def exact_hessian_diag(self, t: Tensor | float, x: Tensor) -> Tensor:
+        return self._problem.exact_hessian_diag(t, x)
+
+
+G_BrownianBenchmark = GBrownianPDE

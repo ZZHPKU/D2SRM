@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-from neural_j.benchmark.case_store import save_case
 from neural_j.config.batch_sizes import effective_train_batch_sizes, effective_val_batch_sizes
 from neural_j.config.registry import (
-    build_benchmark,
     build_derivative_backend,
-    build_driver,
     build_model,
+    build_pde,
+    build_solution_oracle,
 )
 from neural_j.config.schema import ExperimentConfig
 from neural_j.config.validate import (
@@ -24,6 +22,10 @@ from neural_j.trainer.checkpoint import save_checkpoint
 from neural_j.trainer.logging import ListLogger, MetricLogger
 from neural_j.trainer.loop import train_step
 from neural_j.trainer.optimizer import build_optimizer
+from neural_j.problem.base import problem_fingerprint
+
+
+_AUTO_ORACLE = object()
 
 
 _FINAL_SUMMARY_SHARED_KEYS = (
@@ -66,16 +68,34 @@ def _merge_final_metrics(train_metrics: dict, validation_metrics: dict) -> dict:
     }
 
 
-def build_training_components(cfg: ExperimentConfig):
-    validate_config(cfg)
+def build_training_components(
+    cfg: ExperimentConfig,
+    *,
+    pde=None,
+    oracle=_AUTO_ORACLE,
+):
     device = resolve_device(cfg.runtime)
     dtype = resolve_dtype(cfg.runtime)
+    if pde is None:
+        validate_config(cfg)
+        pde = build_pde(cfg, device=device, dtype=dtype)
+    else:
+        validate_config(cfg, pde=pde)
+    if oracle is _AUTO_ORACLE:
+        oracle = build_solution_oracle(pde)
+    if oracle is not None:
+        oracle_fingerprint = getattr(oracle, "problem_fingerprint", None)
+        if oracle_fingerprint != problem_fingerprint(pde):
+            raise ValueError("SolutionOracle and ParabolicPDE fingerprints differ")
+        if getattr(oracle, "d", None) != pde.d or float(
+            getattr(oracle, "T", float("nan"))
+        ) != float(pde.T):
+            raise ValueError("SolutionOracle and ParabolicPDE geometry differs")
     train_global, train_device = effective_train_batch_sizes(cfg)
     val_global, val_device = effective_val_batch_sizes(cfg)
-    benchmark = build_benchmark(cfg, device=device, dtype=dtype)
     sampler = BrownianSampler(
-        x0=benchmark.x0,
-        T=cfg.pde.T,
+        x0=pde.x0,
+        T=pde.T,
         N=cfg.grid.N,
         train_device_batch_size=train_device,
         val_device_batch_size=val_device,
@@ -84,12 +104,11 @@ def build_training_components(cfg: ExperimentConfig):
         device=device,
         dtype=dtype,
     )
-    model = build_model(cfg, benchmark=benchmark).to(device=device, dtype=dtype)
+    model = build_model(cfg, pde=pde).to(device=device, dtype=dtype)
     if cfg.model.mode == "time_layers" and cfg.model.initial_layer_mode == "fixed_jet":
-        if not hasattr(model, "x0") or not model.x0.equal(benchmark.x0):
-            raise RuntimeError("fixed-jet model and benchmark must share the same x0")
-    backend = build_derivative_backend(cfg)
-    driver = build_driver(cfg)
+        if not hasattr(model, "x0") or not model.x0.equal(pde.x0):
+            raise RuntimeError("fixed-jet model and PDE must share the same x0")
+    backend = build_derivative_backend(cfg, pde=pde)
     optimizer = build_optimizer(model, cfg.train)
     return {
         "device": device,
@@ -98,11 +117,13 @@ def build_training_components(cfg: ExperimentConfig):
         "train_device_batch_size": train_device,
         "val_global_batch_size": val_global,
         "val_device_batch_size": val_device,
-        "benchmark": benchmark,
+        "pde": pde,
+        "oracle": oracle,
+        "benchmark": pde,
         "sampler": sampler,
         "model": model,
         "backend": backend,
-        "driver": driver,
+        "driver": None,
         "optimizer": optimizer,
     }
 
@@ -110,6 +131,8 @@ def build_training_components(cfg: ExperimentConfig):
 def run_training(
     cfg: ExperimentConfig,
     *,
+    pde=None,
+    oracle=_AUTO_ORACLE,
     logger: MetricLogger | None = None,
     output_dir: str | Path | None = None,
     run_spec=None,
@@ -131,4 +154,9 @@ def run_training(
         )
         if configured != requested:
             raise ValueError("output_dir differs from run_spec.output_dir")
-    return execute_training_run(cfg, run_spec, logger=logger)
+    execution_kwargs = {"logger": logger}
+    if pde is not None:
+        execution_kwargs["pde"] = pde
+    if oracle is not _AUTO_ORACLE:
+        execution_kwargs["oracle"] = oracle
+    return execute_training_run(cfg, run_spec, **execution_kwargs)

@@ -17,6 +17,7 @@ from neural_j.config.schema import ExperimentConfig
 from neural_j.model.batched_time_layers import BatchedTimeLayerModel
 from neural_j.model.mlp import CenteredSoftplus, canonical_activation_name
 from neural_j.model.space_time import SpaceTimeModel
+from neural_j.problem.base import problem_fingerprint
 from neural_j.trainer.lr_schedule import (
     canonical_lr_schedule,
     lr_for_step,
@@ -146,10 +147,18 @@ def _hard_terminal_metadata(model: SpaceTimeModel) -> tuple[float, str]:
     model_T = getattr(model, "T", terminal_T)
     if float(model_T) != float(terminal_T):
         raise ValueError("hard-terminal model and terminal condition T differ")
-    fingerprint = getattr(terminal, "case_fingerprint", None)
+    fingerprint = getattr(
+        terminal,
+        "problem_fingerprint",
+        getattr(terminal, "case_fingerprint", None),
+    )
     if not isinstance(fingerprint, str) or not fingerprint:
         raise TypeError("hard-terminal condition must expose a case fingerprint")
-    model_fingerprint = getattr(model, "case_fingerprint", fingerprint)
+    model_fingerprint = getattr(
+        model,
+        "problem_fingerprint",
+        getattr(model, "case_fingerprint", fingerprint),
+    )
     if model_fingerprint != fingerprint:
         raise ValueError(
             "hard-terminal model and terminal condition case fingerprints differ"
@@ -251,7 +260,22 @@ def _configured_case_fingerprint(cfg: ExperimentConfig) -> str:
     return case.fingerprint
 
 
-def _benchmark_signature(cfg: ExperimentConfig) -> dict[str, object]:
+def _benchmark_signature(
+    cfg: ExperimentConfig,
+    *,
+    pde=None,
+) -> dict[str, object]:
+    if pde is not None and getattr(pde, "problem_id", None) != "g_brownian":
+        return {
+            "version": BENCHMARK_SIGNATURE_VERSION,
+            "benchmark": str(pde.problem_id),
+            "d": int(pde.d),
+            "T": float(pde.T),
+            "x0": [float(value) for value in pde.x0.detach().cpu().tolist()],
+            "problem_fingerprint": problem_fingerprint(pde),
+            "driver_gradient": bool(pde.derivative_requirements.gradient),
+            "driver_hessian_channel": pde.derivative_requirements.hessian.value,
+        }
     if cfg.pde.benchmark != "g_brownian":
         raise ValueError(f"unsupported checkpoint benchmark: {cfg.pde.benchmark!r}")
     x0 = (
@@ -272,7 +296,11 @@ def _benchmark_signature(cfg: ExperimentConfig) -> dict[str, object]:
     }
 
 
-def _expected_model_signature(cfg: ExperimentConfig) -> dict[str, object]:
+def _expected_model_signature(
+    cfg: ExperimentConfig,
+    *,
+    pde=None,
+) -> dict[str, object]:
     hidden_layers = int(cfg.model.hidden_layers)
     width = int(cfg.model.width)
     activation = canonical_activation_name(cfg.model.activation)
@@ -296,7 +324,11 @@ def _expected_model_signature(cfg: ExperimentConfig) -> dict[str, object]:
             common.update(
                 {
                     "terminal_T": float(cfg.pde.T),
-                    "case_fingerprint": _configured_case_fingerprint(cfg),
+                    "case_fingerprint": (
+                        problem_fingerprint(pde)
+                        if pde is not None
+                        else _configured_case_fingerprint(cfg)
+                    ),
                 }
             )
         elif ansatz != "plain":
@@ -522,12 +554,13 @@ def save_checkpoint(
     history: Mapping[str, object] | None = None,
     event_point: Mapping[str, object] | None = None,
     checkpoint_reasons: tuple[str, ...] | list[str] = (),
+    pde=None,
 ) -> None:
     cfg_mapping = _cfg_mapping(cfg)
     parsed_cfg = _parse_config(cfg_mapping)
     actual_model_signature = _model_signature(model)
-    expected_model_signature = _expected_model_signature(parsed_cfg)
-    benchmark_signature = _benchmark_signature(parsed_cfg)
+    expected_model_signature = _expected_model_signature(parsed_cfg, pde=pde)
+    benchmark_signature = _benchmark_signature(parsed_cfg, pde=pde)
     _assert_matching_signature(
         actual_model_signature,
         expected_model_signature,
@@ -617,6 +650,7 @@ def load_checkpoint(
     cfg,
     optimizer=None,
     map_location=None,
+    pde=None,
 ) -> dict:
     payload = load_checkpoint_payload(path, map_location=map_location)
     if payload.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
@@ -691,7 +725,7 @@ def load_checkpoint(
     destination_model_signature = _model_signature(model)
     _assert_matching_signature(
         destination_model_signature,
-        _expected_model_signature(destination_cfg),
+        _expected_model_signature(destination_cfg, pde=pde),
         name="destination model/config",
     )
 
@@ -700,12 +734,12 @@ def load_checkpoint(
         raise TypeError("checkpoint benchmark_signature must be a mapping")
     _assert_matching_signature(
         saved_benchmark_signature,
-        _benchmark_signature(verification_cfg),
+        _benchmark_signature(verification_cfg, pde=pde),
         name="checkpoint benchmark/config",
     )
     _assert_matching_signature(
         saved_benchmark_signature,
-        _benchmark_signature(destination_cfg),
+        _benchmark_signature(destination_cfg, pde=pde),
         name="destination benchmark",
     )
 
@@ -714,7 +748,7 @@ def load_checkpoint(
         raise TypeError("checkpoint model_signature must be a mapping")
     _assert_matching_signature(
         saved_model_signature,
-        _expected_model_signature(verification_cfg),
+        _expected_model_signature(verification_cfg, pde=pde),
         name="checkpoint model/config",
     )
     _assert_matching_signature(

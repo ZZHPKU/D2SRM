@@ -234,6 +234,9 @@ class BatchedTimeLayerModel(nn.Module):
         d2_delta = (A_delta * delta_frozen).sum(dim=-1)
         diagonal = torch.diagonal(A0).reshape(1, 1, self.d).expand_as(x)
         trace = diagonal.sum(dim=-1)
+        full_hessian = A0.reshape(1, 1, self.d, self.d).expand(
+            *x.shape[:2], self.d, self.d
+        )
         return TimeBlockDerivativeBundle(
             y=y,
             grad_x=grad_x,
@@ -241,4 +244,5 @@ class BatchedTimeLayerModel(nn.Module):
             d2_delta=d2_delta,
             diag_hessian=diagonal,
             trace=trace,
+            full_hessian=full_hessian,
         )

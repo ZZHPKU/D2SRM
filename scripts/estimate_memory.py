@@ -114,20 +114,19 @@ def estimate(
                 train_step(
                     cfg=cfg,
                     model=components["model"],
-                    benchmark=components["benchmark"],
+                    pde=components["pde"],
                     sampler=components["sampler"],
                     backend=components["backend"],
-                    driver=components["driver"],
                     optimizer=components["optimizer"],
                 )
             )
         validation = validate(
             cfg=cfg,
             model=components["model"],
-            benchmark=components["benchmark"],
+            pde=components["pde"],
+            oracle=components["oracle"],
             sampler=components["sampler"],
             backend=components["backend"],
-            driver=components["driver"],
             kind="periodic",
         )
 

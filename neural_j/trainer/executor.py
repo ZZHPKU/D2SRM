@@ -36,6 +36,7 @@ from neural_j.trainer.lr_schedule import (
 from neural_j.trainer.rng import restore_training_rng_state
 from neural_j.trainer.run_spec import RunSpec, run_spec_from_mapping, validate_run_spec
 from neural_j.trainer import experiment as experiment_module
+from neural_j.problem.base import problem_fingerprint
 
 
 FULL_HESSIAN_FINAL_FIELDS = (
@@ -192,6 +193,27 @@ def _persist_case(output_dir: Path | None, benchmark) -> None:
     save_case(case, output_dir / "case.json")
 
 
+def _persist_problem_identity(output_dir: Path | None, pde) -> None:
+    problem_id = getattr(pde, "problem_id", None)
+    if output_dir is None or problem_id in {None, "g_brownian"}:
+        return
+    _write_json(
+        output_dir / "problem.json",
+        {
+            "schema_version": 1,
+            "problem_id": problem_id,
+            "problem_fingerprint": problem_fingerprint(pde),
+            "d": int(pde.d),
+            "T": float(pde.T),
+            "x0": [float(value) for value in pde.x0.detach().cpu().tolist()],
+            "derivative_requirements": {
+                "gradient": pde.derivative_requirements.gradient,
+                "hessian": pde.derivative_requirements.hessian.value,
+            },
+        },
+    )
+
+
 def _log_event(
     writer: HistoryWriter,
     logger: MetricLogger,
@@ -264,6 +286,7 @@ def _save_execution_checkpoint(
         history=writer.prefix_metadata(),
         event_point=event_point,
         checkpoint_reasons=reasons,
+        pde=components.get("pde"),
     )
     _log_event(
         writer,
@@ -285,13 +308,15 @@ def execute_training_run(
     spec: RunSpec,
     *,
     logger: MetricLogger | None = None,
+    pde=None,
+    oracle=experiment_module._AUTO_ORACLE,
 ) -> tuple[object, list[dict[str, object]]]:
     validate_run_spec(spec)
     if spec.mode == "fresh" and spec.output_dir is not None:
         requested_output = Path(spec.output_dir).expanduser()
         if requested_output.exists() and any(requested_output.iterdir()):
             raise ValueError("output_dir must be empty for fresh runs")
-    validate_config(cfg)
+    validate_config(cfg, pde=pde) if pde is not None else validate_config(cfg)
     logger = logger or ListLogger()
     parent_payload: dict[str, object] | None = None
     parent_checkpoint: Path | None = None
@@ -327,9 +352,17 @@ def execute_training_run(
     )
 
     _seed_model(spec.model_init_seed)
-    components = experiment_module.build_training_components(cfg)
+    component_kwargs = {}
+    if pde is not None:
+        component_kwargs["pde"] = pde
+    if oracle is not experiment_module._AUTO_ORACLE:
+        component_kwargs["oracle"] = oracle
+    components = experiment_module.build_training_components(cfg, **component_kwargs)
     components["logger"] = logger
-    _persist_case(output_dir, components["benchmark"])
+    runtime_pde = components.get("pde", components.get("benchmark"))
+    runtime_oracle = components.get("oracle", runtime_pde)
+    _persist_case(output_dir, runtime_pde)
+    _persist_problem_identity(output_dir, runtime_pde)
 
     if parent_payload is not None and parent_checkpoint is not None:
         load_checkpoint(
@@ -338,6 +371,7 @@ def execute_training_run(
             optimizer=components["optimizer"],
             cfg=cfg,
             map_location=components["device"],
+            pde=runtime_pde,
         )
         restore_training_rng_state(
             parent_payload["rng_state"],
@@ -355,9 +389,16 @@ def execute_training_run(
             },
         )
     else:
-        base_metrics = runtime_log_fields(cfg, components["device"])
-        if hasattr(components["benchmark"], "case"):
-            base_metrics.update(components["benchmark"].case.to_log_dict())
+        if "pde" in components:
+            base_metrics = runtime_log_fields(
+                cfg,
+                components["device"],
+                pde=runtime_pde,
+            )
+        else:
+            base_metrics = runtime_log_fields(cfg, components["device"])
+        if hasattr(runtime_pde, "case"):
+            base_metrics.update(runtime_pde.case.to_log_dict())
         base_metrics["runtime/model_init_seed"] = spec.model_init_seed
         base_metrics["runtime/lr_schedule"] = [
             {"start_step": change.start_step, "lr": change.lr}
@@ -386,10 +427,9 @@ def execute_training_run(
         train_metrics = experiment_module.train_step(
             cfg=cfg,
             model=components["model"],
-            benchmark=components["benchmark"],
+            pde=runtime_pde,
             sampler=components["sampler"],
             backend=components["backend"],
-            driver=components["driver"],
             optimizer=components["optimizer"],
         )
         train_metrics.setdefault("train/lr", applied_lr)
@@ -404,10 +444,10 @@ def execute_training_run(
             periodic_metrics = experiment_module.validate(
                 cfg=cfg,
                 model=components["model"],
-                benchmark=components["benchmark"],
+                pde=runtime_pde,
+                oracle=runtime_oracle,
                 sampler=components["sampler"],
                 backend=components["backend"],
-                driver=components["driver"],
                 kind="periodic",
             )
             _log_event(
@@ -455,10 +495,10 @@ def execute_training_run(
     final_metrics = experiment_module.validate(
         cfg=cfg,
         model=components["model"],
-        benchmark=components["benchmark"],
+        pde=runtime_pde,
+        oracle=runtime_oracle,
         sampler=components["sampler"],
         backend=components["backend"],
-        driver=components["driver"],
         kind="final",
     )
     if cfg.validation.include_full_hessian_final:

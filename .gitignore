@@ -25,7 +25,9 @@ env/
 outputs/
 runs/
 checkpoints/
-results/
+results/*
+!results/paper/
+!results/paper/**
 *.pt
 *.pth
 *.ckpt

@@ -5,8 +5,8 @@ from typing import Protocol
 
 from torch import Tensor
 
-from neural_j.benchmark.base import PDEBenchmark
 from neural_j.derivative_backend.outputs import DerivativeBundle
+from neural_j.problem.base import ParabolicPDE
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,6 @@ class Driver(Protocol):
         x: Tensor,
         y: Tensor,
         derivatives: DerivativeBundle,
-        benchmark: PDEBenchmark,
+        benchmark: ParabolicPDE,
     ) -> Tensor:
         ...

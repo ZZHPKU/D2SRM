@@ -13,6 +13,7 @@ class DerivativeBundle:
     d2_delta: Tensor | None
     diag_hessian: Tensor | None
     trace: Tensor | None
+    full_hessian: Tensor | None = None
 
 
 @dataclass
@@ -21,5 +22,6 @@ class TimeBlockDerivativeBundle:
     grad_x: Tensor
     d1_delta: Tensor
     d2_delta: Tensor
-    diag_hessian: Tensor
+    diag_hessian: Tensor | None
     trace: Tensor
+    full_hessian: Tensor | None = None

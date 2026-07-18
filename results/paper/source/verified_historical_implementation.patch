@@ -1,0 +1,3679 @@
+diff --git a/neural_j/evaluator/checkpoint_selection.py b/neural_j/evaluator/checkpoint_selection.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a039823faf752a3626ed4a37626def38bbb44109
+--- /dev/null
++++ b/neural_j/evaluator/checkpoint_selection.py
+@@ -0,0 +1,552 @@
++from __future__ import annotations
++
++import argparse
++import copy
++import csv
++import hashlib
++import json
++import math
++import os
++import re
++import tempfile
++from collections.abc import Mapping, Sequence
++from pathlib import Path
++
++import torch
++
++from neural_j.benchmark.g_brownian import x0_tensor
++from neural_j.config.batch_sizes import (
++    effective_train_batch_sizes,
++    effective_val_batch_sizes,
++)
++from neural_j.config.load import experiment_config_from_mapping
++from neural_j.config.schema import ExperimentConfig
++from neural_j.config.validate import resolve_dtype
++from neural_j.evaluator.validation import validate
++from neural_j.evaluator.path_bank import (
++    brownian_batch_sha256,
++    load_path_bank,
++    tensor_sha256,
++)
++from neural_j.sampler.batch import BrownianBatch
++from neural_j.sampler.brownian import BrownianSampler
++from neural_j.trainer.checkpoint import CHECKPOINT_SCHEMA_VERSION, load_checkpoint
++from neural_j.trainer.experiment import build_training_components
++from neural_j.trainer.rng import preserve_global_torch_rng
++from neural_j.trainer.run_spec import run_spec_from_mapping
++
++
++SELECTION_SCHEMA_VERSION = 1
++SELECTION_METRIC = "val/total_loss"
++TIE_BREAK = "earliest_step"
++_CHECKPOINT_NAME = re.compile(r"checkpoint_step_(\d{8})\.pt")
++
++
++def _load_json_mapping(path: Path, *, label: str) -> dict[str, object]:
++    if not path.is_file():
++        raise FileNotFoundError(f"missing {label}: {path}")
++    raw = json.loads(path.read_text(encoding="utf-8"))
++    if not isinstance(raw, Mapping):
++        raise TypeError(f"{label} must contain a JSON object")
++    return copy.deepcopy(dict(raw))
++
++
++def _atomic_write_json(path: Path, value: object) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    descriptor, temporary_name = tempfile.mkstemp(
++        dir=path.parent,
++        prefix=f".{path.name}.",
++        suffix=".tmp",
++    )
++    try:
++        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
++            json.dump(
++                value,
++                stream,
++                indent=2,
++                ensure_ascii=False,
++                sort_keys=True,
++                allow_nan=False,
++            )
++            stream.write("\n")
++        os.replace(temporary_name, path)
++    except BaseException:
++        try:
++            os.close(descriptor)
++        except OSError:
++            pass
++        Path(temporary_name).unlink(missing_ok=True)
++        raise
++
++
++def _atomic_write_csv(path: Path, rows: Sequence[Mapping[str, object]]) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    metric_fields = sorted(
++        {
++            key
++            for row in rows
++            for key in row.get("metrics", {})
++            if isinstance(key, str)
++            and key.startswith(("val/", "runtime/", "memory/"))
++        }
++    )
++    fields = (
++        "step",
++        "checkpoint",
++        "checkpoint_sha256",
++        "validation_data_sha256",
++        *metric_fields,
++    )
++    descriptor, temporary_name = tempfile.mkstemp(
++        dir=path.parent,
++        prefix=f".{path.name}.",
++        suffix=".tmp",
++    )
++    try:
++        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
++            writer = csv.DictWriter(stream, fieldnames=fields)
++            writer.writeheader()
++            for row in rows:
++                writer.writerow(
++                    {
++                        "step": row["step"],
++                        "checkpoint": row["checkpoint"],
++                        "checkpoint_sha256": row["checkpoint_sha256"],
++                        "validation_data_sha256": row["validation_data_sha256"],
++                        **row["metrics"],
++                    }
++                )
++        os.replace(temporary_name, path)
++    except BaseException:
++        try:
++            os.close(descriptor)
++        except OSError:
++            pass
++        Path(temporary_name).unlink(missing_ok=True)
++        raise
++
++
++def _sha256_file(path: Path) -> str:
++    digest = hashlib.sha256()
++    with path.open("rb") as stream:
++        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
++            digest.update(chunk)
++    return digest.hexdigest()
++
++
++def _tensor_sha256(value: torch.Tensor) -> str:
++    return tensor_sha256(value)
++
++
++def _validation_data_sha256(batch: BrownianBatch) -> str:
++    return brownian_batch_sha256(batch)
++
++
++def _require_positive_int(value: object, *, name: str) -> int:
++    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
++        raise ValueError(f"{name} must be a positive integer")
++    return value
++
++
++def _prepare_output_dir(output_dir: str | Path, *, run_dir: Path) -> Path:
++    output = Path(output_dir).expanduser().resolve()
++    if output == run_dir or run_dir in output.parents:
++        raise ValueError("selection output_dir must be outside the immutable run directory")
++    if output.exists() and any(output.iterdir()):
++        raise FileExistsError(f"selection output_dir must be absent or empty: {output}")
++    return output
++
++
++def _config_for_run(
++    run_dir: Path,
++    *,
++    expected_validation_paths: int,
++) -> tuple[dict[str, object], ExperimentConfig, Path, Path]:
++    config_path = run_dir / "config.json"
++    raw_config = _load_json_mapping(config_path, label="run config.json")
++    case_path = run_dir / "case.json"
++    if not case_path.is_file():
++        raise FileNotFoundError(f"missing frozen run case: {case_path}")
++
++    evaluation_mapping = copy.deepcopy(raw_config)
++    pde = evaluation_mapping.get("pde")
++    if not isinstance(pde, Mapping):
++        raise TypeError("run config pde must be a mapping")
++    pde = dict(pde)
++    pde["case_file"] = str(case_path)
++    pde["case_seed"] = None
++    pde["num_modes"] = None
++    pde["phase_min_abs_sin"] = None
++    evaluation_mapping["pde"] = pde
++    cfg = experiment_config_from_mapping(evaluation_mapping)
++
++    if cfg.sampler.val_global_batch_size != expected_validation_paths:
++        raise ValueError(
++            "run validation global batch differs from expected validation paths: "
++            f"{cfg.sampler.val_global_batch_size} != {expected_validation_paths}"
++        )
++    if cfg.sampler.device_batch_size is None or cfg.sampler.val_device_batch_size is None:
++        raise ValueError("selection requires explicit train and validation device batch sizes")
++    _, train_device = effective_train_batch_sizes(cfg)
++    _, val_device = effective_val_batch_sizes(cfg)
++    if train_device != val_device:
++        raise ValueError(
++            "selection requires equal train and validation device batch sizes: "
++            f"{train_device} != {val_device}"
++        )
++    return raw_config, cfg, config_path, case_path
++
++
++def _expected_candidate_steps(*, train_steps: int, frequency: int) -> list[int]:
++    _require_positive_int(train_steps, name="train steps")
++    _require_positive_int(frequency, name="checkpoint frequency")
++    steps = list(range(frequency, train_steps + 1, frequency))
++    if not steps or steps[-1] != train_steps:
++        steps.append(train_steps)
++    return steps
++
++
++def _candidate_paths(run_dir: Path, steps: Sequence[int], *, final_step: int) -> list[Path]:
++    paths = [
++        (
++            run_dir / "final_checkpoint.pt"
++            if step == final_step
++            else run_dir / "checkpoints" / f"checkpoint_step_{step:08d}.pt"
++        )
++        for step in steps
++    ]
++    missing = [str(path) for path in paths if not path.is_file()]
++    if missing:
++        raise FileNotFoundError("missing candidate checkpoint(s): " + ", ".join(missing))
++    return paths
++
++
++def _validate_checkpoint_filename(path: Path, *, expected_step: int, final_step: int) -> None:
++    if expected_step == final_step:
++        if path.name != "final_checkpoint.pt":
++            raise ValueError("final candidate must use final_checkpoint.pt")
++        return
++    match = _CHECKPOINT_NAME.fullmatch(path.name)
++    if match is None or int(match.group(1)) != expected_step:
++        raise ValueError(
++            f"checkpoint filename does not encode expected step {expected_step}: {path.name}"
++        )
++
++
++def _validate_checkpoint_payload(
++    payload: Mapping[str, object],
++    *,
++    expected_step: int,
++    final_step: int,
++    raw_config: Mapping[str, object],
++    seen_steps: set[int],
++) -> None:
++    if payload.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
++        raise ValueError("selection requires schema-v3 checkpoints")
++    if payload.get("resume_fidelity") != "exact":
++        raise ValueError("selection requires resume_fidelity='exact' checkpoints")
++    completed_step = payload.get("completed_step")
++    if isinstance(completed_step, bool) or not isinstance(completed_step, int):
++        raise TypeError("checkpoint completed_step must be an integer")
++    if completed_step in seen_steps:
++        raise ValueError(f"duplicate checkpoint completed_step: {completed_step}")
++    seen_steps.add(completed_step)
++    if completed_step != expected_step or payload.get("step") != expected_step:
++        raise ValueError(
++            f"checkpoint step differs from expected candidate: {completed_step} != {expected_step}"
++        )
++    if payload.get("cfg") != raw_config:
++        raise ValueError("checkpoint config differs from run config.json")
++    reasons = payload.get("checkpoint_reasons")
++    if not isinstance(reasons, list) or any(not isinstance(reason, str) for reason in reasons):
++        raise TypeError("checkpoint_reasons must be a list of strings")
++    if expected_step == final_step:
++        if "final" not in reasons:
++            raise ValueError("final checkpoint is missing the final reason")
++    elif "periodic" not in reasons:
++        raise ValueError(f"checkpoint step {expected_step} is missing the periodic reason")
++
++
++def _finite_validation_metrics(metrics: Mapping[str, object]) -> dict[str, float]:
++    selected = {
++        key: value
++        for key, value in metrics.items()
++        if isinstance(key, str)
++        and key.startswith(("val/", "runtime/", "memory/"))
++        and not isinstance(value, (str, bool))
++    }
++    if SELECTION_METRIC not in selected:
++        raise RuntimeError(f"validation metrics are missing {SELECTION_METRIC}")
++    invalid = [
++        key
++        for key, value in selected.items()
++        if isinstance(value, bool)
++        or not isinstance(value, (int, float))
++        or not math.isfinite(float(value))
++    ]
++    if invalid:
++        raise RuntimeError(
++            "validation metrics contain non-finite or non-numeric values: "
++            + ", ".join(sorted(invalid))
++        )
++    return {key: float(value) for key, value in sorted(selected.items())}
++
++
++def _select_best_candidate(candidates: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
++    if not candidates:
++        raise ValueError("at least one candidate is required")
++    return min(
++        candidates,
++        key=lambda candidate: (
++            float(candidate["metrics"][SELECTION_METRIC]),
++            int(candidate["step"]),
++        ),
++    )
++
++
++def _fixed_validation_batch(cfg: ExperimentConfig) -> BrownianBatch:
++    dtype = resolve_dtype(cfg.runtime)
++    cpu = torch.device("cpu")
++    x0 = x0_tensor(cfg.pde.x0, cfg.pde.d, device=cpu, dtype=dtype)
++    sampler = BrownianSampler(
++        x0=x0,
++        T=cfg.pde.T,
++        N=cfg.grid.N,
++        train_device_batch_size=1,
++        val_device_batch_size=cfg.sampler.val_global_batch_size,
++        train_seed=cfg.sampler.train_seed,
++        val_seed=cfg.sampler.val_seed,
++        device=cpu,
++        dtype=dtype,
++    )
++    return sampler.sample_val_batch(batch_size=cfg.sampler.val_global_batch_size)
++
++
++def select_checkpoint_by_validation_loss(
++    run_dir: str | Path,
++    *,
++    output_dir: str | Path,
++    checkpoint_frequency: int = 100,
++    expected_candidate_count: int = 40,
++    expected_validation_paths: int = 2048,
++    expected_validation_data_sha256: str | None = None,
++    validation_path_bank: str | Path | None = None,
++) -> dict[str, object]:
++    run = Path(run_dir).expanduser().resolve()
++    if not run.is_dir():
++        raise FileNotFoundError(f"run directory does not exist: {run}")
++    frequency = _require_positive_int(
++        checkpoint_frequency,
++        name="checkpoint_frequency",
++    )
++    expected_count = _require_positive_int(
++        expected_candidate_count,
++        name="expected_candidate_count",
++    )
++    validation_paths = _require_positive_int(
++        expected_validation_paths,
++        name="expected_validation_paths",
++    )
++    output = _prepare_output_dir(output_dir, run_dir=run)
++    raw_config, cfg, config_path, case_path = _config_for_run(
++        run,
++        expected_validation_paths=validation_paths,
++    )
++    run_spec_path = run / "run_spec.json"
++    run_spec = run_spec_from_mapping(
++        _load_json_mapping(run_spec_path, label="run run_spec.json")
++    )
++    if run_spec.checkpoint_frequency != frequency:
++        raise ValueError(
++            "run checkpoint_frequency differs from selection protocol: "
++            f"{run_spec.checkpoint_frequency} != {frequency}"
++        )
++    steps = _expected_candidate_steps(
++        train_steps=cfg.train.steps,
++        frequency=frequency,
++    )
++    if len(steps) != expected_count:
++        raise ValueError(
++            f"selection expected {expected_count} candidates but protocol yields {len(steps)}"
++        )
++    paths = _candidate_paths(run, steps, final_step=cfg.train.steps)
++
++    path_bank_metadata: dict[str, object] | None = None
++    if validation_path_bank is None:
++        fixed_batch = _fixed_validation_batch(cfg)
++    else:
++        fixed_batch, path_bank_metadata = load_path_bank(
++            validation_path_bank,
++            expected_split="validation",
++            expected_paths=validation_paths,
++            expected_N=cfg.grid.N,
++            expected_d=cfg.pde.d,
++            expected_T=cfg.pde.T,
++            expected_dtype=cfg.runtime.dtype,
++        )
++        if path_bank_metadata["seed"] != cfg.sampler.val_seed:
++            raise ValueError("validation path-bank seed differs from run val_seed")
++        expected_x0 = x0_tensor(
++            cfg.pde.x0,
++            cfg.pde.d,
++            device=torch.device("cpu"),
++            dtype=resolve_dtype(cfg.runtime),
++        )
++        if not torch.equal(fixed_batch.X[:, 0, :], expected_x0.expand(validation_paths, -1)):
++            raise ValueError("validation path-bank x0 differs from run config")
++    validation_data_sha256 = _validation_data_sha256(fixed_batch)
++    dW_sha256 = _tensor_sha256(fixed_batch.dW)
++    X_sha256 = _tensor_sha256(fixed_batch.X)
++    if (
++        expected_validation_data_sha256 is not None
++        and validation_data_sha256 != expected_validation_data_sha256
++    ):
++        raise RuntimeError(
++            "fixed validation data hash differs from the expected suite hash: "
++            f"{validation_data_sha256} != {expected_validation_data_sha256}"
++        )
++    validation_data = {
++        "schema_version": 1,
++        "split": "validation",
++        "seed": cfg.sampler.val_seed,
++        "global_batch_size": cfg.sampler.val_global_batch_size,
++        "device_batch_size": cfg.sampler.val_device_batch_size,
++        "N": cfg.grid.N,
++        "d": cfg.pde.d,
++        "dtype": cfg.runtime.dtype,
++        "generator_device": "cpu",
++        "dW_sha256": dW_sha256,
++        "X_sha256": X_sha256,
++        "data_sha256": validation_data_sha256,
++        "path_bank": path_bank_metadata,
++    }
++
++    candidates: list[dict[str, object]] = []
++    seen_steps: set[int] = set()
++    with preserve_global_torch_rng():
++        components = build_training_components(cfg)
++        for expected_step, checkpoint_path in zip(steps, paths):
++            _validate_checkpoint_filename(
++                checkpoint_path,
++                expected_step=expected_step,
++                final_step=cfg.train.steps,
++            )
++            payload = load_checkpoint(
++                checkpoint_path,
++                model=components["model"],
++                cfg=cfg,
++                map_location="cpu",
++            )
++            _validate_checkpoint_payload(
++                payload,
++                expected_step=expected_step,
++                final_step=cfg.train.steps,
++                raw_config=raw_config,
++                seen_steps=seen_steps,
++            )
++            metrics = validate(
++                cfg=cfg,
++                model=components["model"],
++                benchmark=components["benchmark"],
++                sampler=components["sampler"],
++                backend=components["backend"],
++                driver=components["driver"],
++                kind="periodic",
++                batch=fixed_batch,
++            )
++            current_data_sha256 = _validation_data_sha256(fixed_batch)
++            if current_data_sha256 != validation_data_sha256:
++                raise RuntimeError(
++                    f"fixed validation data changed while evaluating step {expected_step}"
++                )
++            candidates.append(
++                {
++                    "step": expected_step,
++                    "checkpoint": str(checkpoint_path),
++                    "checkpoint_sha256": _sha256_file(checkpoint_path),
++                    "validation_data_sha256": current_data_sha256,
++                    "metrics": _finite_validation_metrics(metrics),
++                }
++            )
++            del payload, metrics
++
++    best = _select_best_candidate(candidates)
++    candidate_artifact = {
++        "schema_version": SELECTION_SCHEMA_VERSION,
++        "selection_metric": SELECTION_METRIC,
++        "tie_break": TIE_BREAK,
++        "expected_steps": steps,
++        "run": {
++            "directory": str(run),
++            "config_sha256": _sha256_file(config_path),
++            "run_spec_sha256": _sha256_file(run_spec_path),
++            "case_sha256": _sha256_file(case_path),
++        },
++        "validation_data": validation_data,
++        "candidates": candidates,
++    }
++    candidate_json_path = output / "candidate_metrics.json"
++    candidate_csv_path = output / "candidate_metrics.csv"
++    _atomic_write_json(candidate_json_path, candidate_artifact)
++    _atomic_write_csv(candidate_csv_path, candidates)
++
++    selection = {
++        "schema_version": SELECTION_SCHEMA_VERSION,
++        "selection_metric": SELECTION_METRIC,
++        "tie_break": TIE_BREAK,
++        "candidate_count": len(candidates),
++        "candidate_metrics_file": candidate_json_path.name,
++        "candidate_metrics_sha256": _sha256_file(candidate_json_path),
++        "validation_data": validation_data,
++        "selected_checkpoint": {
++            "step": best["step"],
++            "checkpoint": best["checkpoint"],
++            "checkpoint_sha256": best["checkpoint_sha256"],
++            SELECTION_METRIC: best["metrics"][SELECTION_METRIC],
++        },
++    }
++    _atomic_write_json(output / "selection.json", selection)
++    return selection
++
++
++def _parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        description=(
++            "Select the earliest checkpoint with minimum val/total_loss on one "
++            "fixed CPU-generated validation batch."
++        )
++    )
++    parser.add_argument("--run-dir", required=True, type=Path)
++    parser.add_argument("--output-dir", required=True, type=Path)
++    parser.add_argument("--checkpoint-frequency", type=int, default=100)
++    parser.add_argument("--expected-candidate-count", type=int, default=40)
++    parser.add_argument("--expected-validation-paths", type=int, default=2048)
++    parser.add_argument("--expected-validation-data-sha256")
++    parser.add_argument("--validation-path-bank", type=Path)
++    return parser
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    args = _parser().parse_args(argv)
++    selection = select_checkpoint_by_validation_loss(
++        args.run_dir,
++        output_dir=args.output_dir,
++        checkpoint_frequency=args.checkpoint_frequency,
++        expected_candidate_count=args.expected_candidate_count,
++        expected_validation_paths=args.expected_validation_paths,
++        expected_validation_data_sha256=args.expected_validation_data_sha256,
++        validation_path_bank=args.validation_path_bank,
++    )
++    print(json.dumps(selection["selected_checkpoint"], sort_keys=True))
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
++
++
++__all__ = [
++    "SELECTION_METRIC",
++    "TIE_BREAK",
++    "select_checkpoint_by_validation_loss",
++]
+diff --git a/neural_j/evaluator/fixed_bank_preflight.py b/neural_j/evaluator/fixed_bank_preflight.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..047da28ec61b4d3064c5f81f00efac83515877f1
+--- /dev/null
++++ b/neural_j/evaluator/fixed_bank_preflight.py
+@@ -0,0 +1,189 @@
++from __future__ import annotations
++
++import argparse
++import copy
++import hashlib
++import json
++import math
++import time
++from collections.abc import Sequence
++from pathlib import Path
++
++import torch
++
++from neural_j.config.batch_sizes import effective_train_batch_sizes
++from neural_j.config.load import load_experiment_config
++from neural_j.evaluator.path_bank import load_path_bank, sha256_file
++from neural_j.evaluator.validation import validate
++from neural_j.trainer.experiment import build_training_components
++from neural_j.trainer.loop import train_step
++from neural_j.trainer.lr_schedule import set_optimizer_lr_for_step
++from neural_j.trainer.preflight import SOFT_MEMORY_BUDGET_BYTES
++from neural_j.trainer.rng import preserve_global_torch_rng
++from neural_j.trainer.run_spec import load_run_spec, validate_run_spec
++
++
++FIXED_BANK_PREFLIGHT_SCHEMA_VERSION = 1
++
++
++def preflight_fixed_evaluation_bank(
++    *,
++    config_file: str | Path,
++    run_spec_file: str | Path,
++    path_bank: str | Path,
++    output_file: str | Path,
++    split: str,
++    expected_paths: int,
++    expected_seed: int,
++) -> dict[str, object]:
++    config_path = Path(config_file).expanduser().resolve()
++    run_spec_path = Path(run_spec_file).expanduser().resolve()
++    cfg = load_experiment_config(config_path)
++    spec = load_run_spec(run_spec_path)
++    validate_run_spec(spec, require_output=True)
++    if cfg.runtime.device != "cuda" or cfg.runtime.dtype != "float32":
++        raise ValueError("fixed-bank preflight requires CUDA float32")
++    if cfg.runtime.amp or not cfg.runtime.log_peak_memory:
++        raise ValueError("fixed-bank preflight requires amp=false and peak logging")
++    _, train_device = effective_train_batch_sizes(cfg)
++    batch, bank_metadata = load_path_bank(
++        path_bank,
++        expected_split=split,
++        expected_paths=expected_paths,
++        expected_N=cfg.grid.N,
++        expected_d=cfg.pde.d,
++        expected_T=cfg.pde.T,
++        expected_dtype=cfg.runtime.dtype,
++    )
++    if bank_metadata["seed"] != expected_seed:
++        raise ValueError("fixed-bank seed differs from expected seed")
++    evaluation_cfg = copy.deepcopy(cfg)
++    evaluation_cfg.sampler.val_global_batch_size = expected_paths
++    evaluation_cfg.sampler.val_device_batch_size = train_device
++    evaluation_cfg.validation.include_full_hessian_final = False
++    if torch.cuda.is_available():
++        torch.cuda.synchronize()
++    started = time.perf_counter()
++    with preserve_global_torch_rng():
++        torch.manual_seed(spec.model_init_seed)
++        torch.cuda.manual_seed_all(spec.model_init_seed)
++        components = build_training_components(cfg)
++        set_optimizer_lr_for_step(components["optimizer"], cfg.train, 1)
++        train_step(
++            cfg=cfg,
++            model=components["model"],
++            benchmark=components["benchmark"],
++            sampler=components["sampler"],
++            backend=components["backend"],
++            driver=components["driver"],
++            optimizer=components["optimizer"],
++        )
++        metrics = validate(
++            cfg=evaluation_cfg,
++            model=components["model"],
++            benchmark=components["benchmark"],
++            sampler=components["sampler"],
++            backend=components["backend"],
++            driver=components["driver"],
++            kind="periodic",
++            batch=batch,
++        )
++    torch.cuda.synchronize()
++    wall_seconds = time.perf_counter() - started
++    peak = metrics.get("memory/cuda_peak_allocated_bytes")
++    if isinstance(peak, bool) or not isinstance(peak, int) or peak <= 0:
++        raise RuntimeError("fixed-bank preflight did not report positive CUDA peak memory")
++    if peak > SOFT_MEMORY_BUDGET_BYTES:
++        raise RuntimeError("fixed-bank evaluator exceeds the 8 GiB soft budget")
++    invalid = [
++        key
++        for key, value in metrics.items()
++        if key.startswith("val/")
++        and (
++            isinstance(value, bool)
++            or not isinstance(value, (int, float))
++            or not math.isfinite(float(value))
++        )
++    ]
++    if invalid:
++        raise RuntimeError("fixed-bank evaluator has non-finite metrics: " + ", ".join(invalid))
++    artifact = {
++        "schema_version": FIXED_BANK_PREFLIGHT_SCHEMA_VERSION,
++        "split": split,
++        "config_file": str(config_path),
++        "config_sha256": sha256_file(config_path),
++        "run_spec_file": str(run_spec_path),
++        "run_spec_sha256": sha256_file(run_spec_path),
++        "config": cfg.to_dict(),
++        "run_spec": spec.to_dict(),
++        "path_bank": bank_metadata,
++        "selected_device_batch_size": train_device,
++        "soft_memory_budget_bytes": SOFT_MEMORY_BUDGET_BYTES,
++        "peak_allocated_bytes": peak,
++        "wall_seconds": wall_seconds,
++        "evaluation_confirmed": True,
++        "metrics": metrics,
++    }
++    destination = Path(output_file).expanduser().resolve()
++    destination.parent.mkdir(parents=True, exist_ok=True)
++    destination.write_text(
++        json.dumps(
++            artifact,
++            indent=2,
++            ensure_ascii=False,
++            sort_keys=True,
++            allow_nan=False,
++        )
++        + "\n",
++        encoding="utf-8",
++    )
++    return artifact
++
++
++def _parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        description="Confirm one frozen regular-evaluation bank on the configured GPU batch."
++    )
++    parser.add_argument("--config", required=True, type=Path)
++    parser.add_argument("--run-spec", required=True, type=Path)
++    parser.add_argument("--path-bank", required=True, type=Path)
++    parser.add_argument("--output", required=True, type=Path)
++    parser.add_argument("--split", required=True)
++    parser.add_argument("--expected-paths", required=True, type=int)
++    parser.add_argument("--expected-seed", required=True, type=int)
++    return parser
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    args = _parser().parse_args(argv)
++    artifact = preflight_fixed_evaluation_bank(
++        config_file=args.config,
++        run_spec_file=args.run_spec,
++        path_bank=args.path_bank,
++        output_file=args.output,
++        split=args.split,
++        expected_paths=args.expected_paths,
++        expected_seed=args.expected_seed,
++    )
++    print(
++        json.dumps(
++            {
++                "selected_device_batch_size": artifact[
++                    "selected_device_batch_size"
++                ],
++                "peak_allocated_bytes": artifact["peak_allocated_bytes"],
++            },
++            sort_keys=True,
++        )
++    )
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
++
++
++__all__ = [
++    "FIXED_BANK_PREFLIGHT_SCHEMA_VERSION",
++    "preflight_fixed_evaluation_bank",
++]
+diff --git a/neural_j/evaluator/held_out_test.py b/neural_j/evaluator/held_out_test.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a05bdd701cc07758ff66a41ea784cfaae54ff3b
+--- /dev/null
++++ b/neural_j/evaluator/held_out_test.py
+@@ -0,0 +1,286 @@
++from __future__ import annotations
++
++import argparse
++import copy
++import json
++import math
++import os
++import tempfile
++import time
++from collections.abc import Mapping, Sequence
++from pathlib import Path
++
++import torch
++
++from neural_j.config.batch_sizes import (
++    effective_train_batch_sizes,
++    effective_val_batch_sizes,
++)
++from neural_j.config.load import experiment_config_from_mapping
++from neural_j.evaluator.path_bank import load_path_bank, sha256_file
++from neural_j.evaluator.validation import validate
++from neural_j.trainer.checkpoint import CHECKPOINT_SCHEMA_VERSION, load_checkpoint
++from neural_j.trainer.experiment import build_training_components
++from neural_j.trainer.rng import preserve_global_torch_rng
++
++
++HELD_OUT_TEST_SCHEMA_VERSION = 1
++
++
++def _load_json(path: Path, *, label: str) -> dict[str, object]:
++    if not path.is_file():
++        raise FileNotFoundError(f"missing {label}: {path}")
++    value = json.loads(path.read_text(encoding="utf-8"))
++    if not isinstance(value, Mapping):
++        raise TypeError(f"{label} must contain a JSON object")
++    return copy.deepcopy(dict(value))
++
++
++def _atomic_write_json(path: Path, value: object) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    descriptor, temporary_name = tempfile.mkstemp(
++        dir=path.parent,
++        prefix=f".{path.name}.",
++        suffix=".tmp",
++    )
++    try:
++        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
++            json.dump(
++                value,
++                stream,
++                indent=2,
++                ensure_ascii=False,
++                sort_keys=True,
++                allow_nan=False,
++            )
++            stream.write("\n")
++        os.replace(temporary_name, path)
++    except BaseException:
++        try:
++            os.close(descriptor)
++        except OSError:
++            pass
++        Path(temporary_name).unlink(missing_ok=True)
++        raise
++
++
++def _prepare_config(run_dir: Path):
++    raw_config = _load_json(run_dir / "config.json", label="run config")
++    case_path = run_dir / "case.json"
++    if not case_path.is_file():
++        raise FileNotFoundError(f"missing frozen run case: {case_path}")
++    mapping = copy.deepcopy(raw_config)
++    pde = dict(mapping["pde"])
++    pde.update(
++        {
++            "case_file": str(case_path),
++            "case_seed": None,
++            "num_modes": None,
++            "phase_min_abs_sin": None,
++        }
++    )
++    mapping["pde"] = pde
++    return raw_config, experiment_config_from_mapping(mapping), case_path
++
++
++def _selected_checkpoint(
++    selection_path: Path,
++    *,
++    run_dir: Path,
++) -> tuple[dict[str, object], Path]:
++    selection = _load_json(selection_path, label="selection artifact")
++    selected = selection.get("selected_checkpoint")
++    if not isinstance(selected, Mapping):
++        raise TypeError("selection artifact is missing selected_checkpoint")
++    candidate_file = selection.get("candidate_metrics_file")
++    if not isinstance(candidate_file, str):
++        raise TypeError("selection artifact is missing candidate_metrics_file")
++    candidate_path = selection_path.parent / candidate_file
++    if sha256_file(candidate_path) != selection.get("candidate_metrics_sha256"):
++        raise RuntimeError("selection candidate-metrics hash mismatch")
++    checkpoint = Path(str(selected.get("checkpoint"))).expanduser().resolve()
++    if run_dir not in checkpoint.parents:
++        raise ValueError("selected checkpoint is outside the run directory")
++    if sha256_file(checkpoint) != selected.get("checkpoint_sha256"):
++        raise RuntimeError("selected checkpoint hash mismatch")
++    return selection, checkpoint
++
++
++def _test_metrics(metrics: Mapping[str, object]) -> dict[str, object]:
++    result: dict[str, object] = {}
++    for key, value in metrics.items():
++        if key.startswith("val/"):
++            key = "test/" + key.removeprefix("val/")
++        elif key.startswith("runtime/validation"):
++            key = "runtime/test" + key.removeprefix("runtime/validation")
++        result[key] = value
++    required = {
++        "test/total_loss",
++        "test/RelRMSE_u",
++        "test/RMSE_u",
++        "test/RMSE_grad",
++        "test/RelRMSE_grad",
++        "test/RMSE_hessian_diag",
++        "test/RelRMSE_hessian_diag",
++        "test/y0_error",
++        "test/z0_error",
++        "test/Gamma0_diag_error",
++    }
++    missing = sorted(required - set(result))
++    if missing:
++        raise RuntimeError("held-out test metrics are missing: " + ", ".join(missing))
++    invalid = [
++        key
++        for key, value in result.items()
++        if key.startswith("test/")
++        and (
++            isinstance(value, bool)
++            or not isinstance(value, (int, float))
++            or not math.isfinite(float(value))
++        )
++    ]
++    if invalid:
++        raise RuntimeError("held-out test metrics are non-finite: " + ", ".join(invalid))
++    return result
++
++
++def evaluate_selected_checkpoint_on_test_bank(
++    run_dir: str | Path,
++    *,
++    selection_file: str | Path,
++    path_bank: str | Path,
++    output_dir: str | Path,
++    expected_test_paths: int = 4096,
++    expected_test_seed: int = 20260801,
++) -> dict[str, object]:
++    run = Path(run_dir).expanduser().resolve()
++    selection_path = Path(selection_file).expanduser().resolve()
++    output = Path(output_dir).expanduser().resolve()
++    if output == run or run in output.parents:
++        raise ValueError("test output_dir must be outside the immutable run directory")
++    if output.exists() and any(output.iterdir()):
++        raise FileExistsError(f"test output_dir must be absent or empty: {output}")
++    raw_config, cfg, case_path = _prepare_config(run)
++    train_global, train_device = effective_train_batch_sizes(cfg)
++    _, val_device = effective_val_batch_sizes(cfg)
++    if train_device != val_device:
++        raise ValueError("held-out test requires equal train and validation device batches")
++    selection, checkpoint = _selected_checkpoint(
++        selection_path,
++        run_dir=run,
++    )
++    batch, bank_metadata = load_path_bank(
++        path_bank,
++        expected_split="test",
++        expected_paths=expected_test_paths,
++        expected_N=cfg.grid.N,
++        expected_d=cfg.pde.d,
++        expected_T=cfg.pde.T,
++        expected_dtype=cfg.runtime.dtype,
++    )
++    if bank_metadata["seed"] != expected_test_seed:
++        raise ValueError("test path-bank seed differs from expected_test_seed")
++
++    evaluation_cfg = copy.deepcopy(cfg)
++    evaluation_cfg.sampler.val_global_batch_size = expected_test_paths
++    evaluation_cfg.sampler.val_device_batch_size = train_device
++    evaluation_cfg.validation.include_full_hessian_final = False
++    if torch.cuda.is_available() and cfg.runtime.device == "cuda":
++        torch.cuda.synchronize()
++    started = time.perf_counter()
++    with preserve_global_torch_rng():
++        components = build_training_components(cfg)
++        payload = load_checkpoint(
++            checkpoint,
++            model=components["model"],
++            cfg=cfg,
++            map_location="cpu",
++        )
++        if payload.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
++            raise ValueError("held-out test requires a schema-v3 checkpoint")
++        if payload.get("resume_fidelity") != "exact":
++            raise ValueError("held-out test requires an exact checkpoint")
++        if payload.get("cfg") != raw_config:
++            raise ValueError("selected checkpoint config differs from run config")
++        raw_metrics = validate(
++            cfg=evaluation_cfg,
++            model=components["model"],
++            benchmark=components["benchmark"],
++            sampler=components["sampler"],
++            backend=components["backend"],
++            driver=components["driver"],
++            kind="periodic",
++            batch=batch,
++        )
++        metrics = _test_metrics(raw_metrics)
++        parameter_count = sum(
++            parameter.numel()
++            for parameter in components["model"].parameters()
++            if parameter.requires_grad
++        )
++    if torch.cuda.is_available() and cfg.runtime.device == "cuda":
++        torch.cuda.synchronize()
++    wall_seconds = time.perf_counter() - started
++    artifact = {
++        "schema_version": HELD_OUT_TEST_SCHEMA_VERSION,
++        "evaluation_count": 1,
++        "run": {
++            "directory": str(run),
++            "config_sha256": sha256_file(run / "config.json"),
++            "case_sha256": sha256_file(case_path),
++            "train_global_batch_size": train_global,
++            "device_batch_size": train_device,
++            "parameter_count": parameter_count,
++        },
++        "selection": {
++            "file": str(selection_path),
++            "sha256": sha256_file(selection_path),
++            "selected_step": int(selection["selected_checkpoint"]["step"]),
++        },
++        "checkpoint": {
++            "path": str(checkpoint),
++            "sha256": sha256_file(checkpoint),
++        },
++        "test_data": bank_metadata,
++        "test_wall_seconds": wall_seconds,
++        "metrics": metrics,
++    }
++    _atomic_write_json(output / "test_metrics.json", artifact)
++    return artifact
++
++
++def _parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        description="Evaluate one selected checkpoint once on a frozen held-out test bank."
++    )
++    parser.add_argument("--run-dir", required=True, type=Path)
++    parser.add_argument("--selection-file", required=True, type=Path)
++    parser.add_argument("--path-bank", required=True, type=Path)
++    parser.add_argument("--output-dir", required=True, type=Path)
++    parser.add_argument("--expected-test-paths", type=int, default=4096)
++    parser.add_argument("--expected-test-seed", type=int, default=20260801)
++    return parser
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    args = _parser().parse_args(argv)
++    artifact = evaluate_selected_checkpoint_on_test_bank(
++        args.run_dir,
++        selection_file=args.selection_file,
++        path_bank=args.path_bank,
++        output_dir=args.output_dir,
++        expected_test_paths=args.expected_test_paths,
++        expected_test_seed=args.expected_test_seed,
++    )
++    print(json.dumps(artifact["metrics"], sort_keys=True))
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
++
++
++__all__ = [
++    "HELD_OUT_TEST_SCHEMA_VERSION",
++    "evaluate_selected_checkpoint_on_test_bank",
++]
+diff --git a/neural_j/evaluator/path_bank.py b/neural_j/evaluator/path_bank.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..796167eee7f003e00f30936e8afd354f0f6f7785
+--- /dev/null
++++ b/neural_j/evaluator/path_bank.py
+@@ -0,0 +1,263 @@
++from __future__ import annotations
++
++import hashlib
++import json
++import math
++import os
++import tempfile
++from collections.abc import Mapping, Sequence
++from pathlib import Path
++
++import torch
++
++from neural_j.benchmark.g_brownian import x0_tensor
++from neural_j.sampler.batch import BrownianBatch
++
++
++PATH_BANK_SCHEMA_VERSION = 1
++UNION_GRID_N = 2800
++
++
++def sha256_file(path: str | Path) -> str:
++    digest = hashlib.sha256()
++    with Path(path).open("rb") as stream:
++        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
++            digest.update(chunk)
++    return digest.hexdigest()
++
++
++def tensor_sha256(value: torch.Tensor) -> str:
++    tensor = value.detach().cpu().contiguous()
++    digest = hashlib.sha256()
++    view = tensor.numpy().view("uint8").reshape(-1)
++    block_size = 64 * 1024 * 1024
++    for start in range(0, view.size, block_size):
++        digest.update(view[start : start + block_size])
++    return digest.hexdigest()
++
++
++def brownian_batch_sha256(batch: BrownianBatch) -> str:
++    dW = batch.dW.detach().cpu().contiguous()
++    X = batch.X.detach().cpu().contiguous()
++    metadata = {
++        "schema_version": 1,
++        "dW_dtype": str(dW.dtype),
++        "dW_shape": list(dW.shape),
++        "X_dtype": str(X.dtype),
++        "X_shape": list(X.shape),
++        "h": float(batch.h),
++    }
++    digest = hashlib.sha256()
++    digest.update(b"neural-j-fixed-validation-data-v1\0")
++    digest.update(
++        json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
++    )
++    for tensor in (dW, X):
++        view = tensor.numpy().view("uint8").reshape(-1)
++        block_size = 64 * 1024 * 1024
++        for start in range(0, view.size, block_size):
++            digest.update(view[start : start + block_size])
++    return digest.hexdigest()
++
++
++def _normalize_x0(x0: float | Sequence[float], d: int) -> list[float]:
++    if isinstance(x0, (int, float)) and not isinstance(x0, bool):
++        return [float(x0)] * d
++    values = [float(value) for value in x0]
++    if len(values) != d:
++        raise ValueError("x0 length must equal d")
++    return values
++
++
++def _atomic_torch_save(value: object, path: Path) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    descriptor, temporary_name = tempfile.mkstemp(
++        dir=path.parent,
++        prefix=f".{path.name}.",
++        suffix=".tmp",
++    )
++    os.close(descriptor)
++    temporary = Path(temporary_name)
++    try:
++        torch.save(value, temporary)
++        os.replace(temporary, path)
++    except BaseException:
++        temporary.unlink(missing_ok=True)
++        raise
++
++
++def save_path_bank(
++    path: str | Path,
++    *,
++    dW: torch.Tensor,
++    split: str,
++    seed: int,
++    T: float,
++    x0: float | Sequence[float],
++    union_grid_N: int | None = None,
++) -> dict[str, object]:
++    if dW.device.type != "cpu" or dW.dtype != torch.float32 or dW.ndim != 3:
++        raise ValueError("path-bank dW must be a CPU float32 tensor with shape [B,N,d]")
++    batch_size, N, d = (int(value) for value in dW.shape)
++    payload = {
++        "schema_version": PATH_BANK_SCHEMA_VERSION,
++        "split": str(split),
++        "seed": int(seed),
++        "T": float(T),
++        "N": N,
++        "d": d,
++        "global_batch_size": batch_size,
++        "dtype": "float32",
++        "x0": _normalize_x0(x0, d),
++        "union_grid_N": union_grid_N,
++        "generation": "cpu_torch_generator_union_grid_v1",
++        "dW_sha256": tensor_sha256(dW),
++        "dW": dW.detach().contiguous(),
++    }
++    destination = Path(path).expanduser().resolve()
++    _atomic_torch_save(payload, destination)
++    return {
++        key: value for key, value in payload.items() if key != "dW"
++    } | {"path": str(destination), "file_sha256": sha256_file(destination)}
++
++
++def load_path_bank(
++    path: str | Path,
++    *,
++    expected_split: str | None = None,
++    expected_paths: int | None = None,
++    expected_N: int | None = None,
++    expected_d: int | None = None,
++    expected_T: float | None = None,
++    expected_dtype: str = "float32",
++) -> tuple[BrownianBatch, dict[str, object]]:
++    source = Path(path).expanduser().resolve()
++    raw = torch.load(source, map_location="cpu", weights_only=True)
++    if not isinstance(raw, Mapping):
++        raise TypeError("path bank must contain a mapping")
++    if raw.get("schema_version") != PATH_BANK_SCHEMA_VERSION:
++        raise ValueError("unsupported path-bank schema_version")
++    checks = {
++        "split": expected_split,
++        "global_batch_size": expected_paths,
++        "N": expected_N,
++        "d": expected_d,
++        "dtype": expected_dtype,
++    }
++    for name, expected in checks.items():
++        if expected is not None and raw.get(name) != expected:
++            raise ValueError(
++                f"path-bank {name} differs from expected value: {raw.get(name)!r} != {expected!r}"
++            )
++    if expected_T is not None and float(raw.get("T")) != float(expected_T):
++        raise ValueError("path-bank T differs from expected value")
++    dW = raw.get("dW")
++    if not torch.is_tensor(dW):
++        raise TypeError("path-bank dW must be a tensor")
++    if dW.device.type != "cpu" or dW.dtype != torch.float32:
++        raise ValueError("path-bank dW must be CPU float32")
++    shape = (
++        int(raw["global_batch_size"]),
++        int(raw["N"]),
++        int(raw["d"]),
++    )
++    if tuple(dW.shape) != shape:
++        raise ValueError(f"path-bank dW shape differs from metadata: {tuple(dW.shape)} != {shape}")
++    if tensor_sha256(dW) != raw.get("dW_sha256"):
++        raise RuntimeError("path-bank dW hash mismatch")
++    x0 = x0_tensor(raw["x0"], shape[2], device=torch.device("cpu"), dtype=dW.dtype)
++    X = torch.empty(shape[0], shape[1] + 1, shape[2], dtype=dW.dtype)
++    X[:, 0, :] = x0
++    X[:, 1:, :] = x0.reshape(1, 1, shape[2]) + torch.cumsum(dW, dim=1)
++    T = float(raw["T"])
++    batch = BrownianBatch(
++        dW=dW.detach(),
++        X=X.detach(),
++        t=torch.linspace(0.0, T, shape[1] + 1, dtype=dW.dtype),
++        h=T / shape[1],
++        batch_size=shape[0],
++        N=shape[1],
++        d=shape[2],
++        seed_info={
++            "split": raw["split"],
++            "seed": int(raw["seed"]),
++            "path_bank": str(source),
++        },
++    )
++    metadata = {key: value for key, value in raw.items() if key != "dW"}
++    metadata.update(
++        {
++            "path": str(source),
++            "file_sha256": sha256_file(source),
++            "X_sha256": tensor_sha256(X),
++            "data_sha256": brownian_batch_sha256(batch),
++        }
++    )
++    return batch, metadata
++
++
++def generate_union_grid_path_banks(
++    output_dir: str | Path,
++    *,
++    split: str,
++    seed: int,
++    path_count: int,
++    d: int,
++    T: float,
++    x0: float | Sequence[float],
++    target_N: Sequence[int],
++    union_grid_N: int = UNION_GRID_N,
++    path_chunk_size: int = 8,
++) -> dict[int, dict[str, object]]:
++    targets = sorted(set(int(value) for value in target_N))
++    if path_count <= 0 or d <= 0 or path_chunk_size <= 0:
++        raise ValueError("path_count, d and path_chunk_size must be positive")
++    if not targets or any(value <= 0 or union_grid_N % value for value in targets):
++        raise ValueError("each target N must be a positive divisor of union_grid_N")
++    output = Path(output_dir).expanduser().resolve()
++    output.mkdir(parents=True, exist_ok=True)
++    banks = {
++        N: torch.empty(path_count, N, d, dtype=torch.float32) for N in targets
++    }
++    generator = torch.Generator(device="cpu").manual_seed(int(seed))
++    fine_scale = math.sqrt(float(T) / union_grid_N)
++    for start in range(0, path_count, path_chunk_size):
++        count = min(path_chunk_size, path_count - start)
++        fine = fine_scale * torch.randn(
++            count,
++            union_grid_N,
++            d,
++            generator=generator,
++            dtype=torch.float32,
++        )
++        for N in targets:
++            ratio = union_grid_N // N
++            banks[N][start : start + count] = fine.reshape(
++                count, N, ratio, d
++            ).sum(dim=2)
++        del fine
++    result: dict[int, dict[str, object]] = {}
++    for N in targets:
++        path = output / f"{split}_seed_{seed}_N_{N}_paths_{path_count}.pt"
++        result[N] = save_path_bank(
++            path,
++            dW=banks.pop(N),
++            split=split,
++            seed=seed,
++            T=T,
++            x0=x0,
++            union_grid_N=union_grid_N,
++        )
++    return result
++
++
++__all__ = [
++    "PATH_BANK_SCHEMA_VERSION",
++    "UNION_GRID_N",
++    "brownian_batch_sha256",
++    "generate_union_grid_path_banks",
++    "load_path_bank",
++    "save_path_bank",
++    "sha256_file",
++    "tensor_sha256",
++]
+diff --git a/neural_j/trainer/preflight.py b/neural_j/trainer/preflight.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f76d7f0540ed4e7aa414b65dc794b67066ac73a
+--- /dev/null
++++ b/neural_j/trainer/preflight.py
+@@ -0,0 +1,500 @@
++from __future__ import annotations
++
++import copy
++import hashlib
++import json
++import math
++import subprocess
++import sys
++from collections.abc import Mapping
++from pathlib import Path
++
++import torch
++
++from neural_j.config.batch_sizes import (
++    effective_train_batch_sizes,
++    effective_val_batch_sizes,
++)
++from neural_j.config.load import experiment_config_from_mapping
++from neural_j.config.schema import ExperimentConfig
++from neural_j.evaluator.validation import validate
++from neural_j.trainer.checkpoint import CHECKPOINT_SCHEMA_VERSION, load_checkpoint
++from neural_j.trainer.compatibility import (
++    assert_fork_compatible,
++    assert_resume_compatible,
++)
++from neural_j.trainer.executor import FULL_HESSIAN_FINAL_FIELDS
++from neural_j.trainer.experiment import build_training_components
++from neural_j.trainer.loop import train_step
++from neural_j.trainer.lr_schedule import set_optimizer_lr_for_step
++from neural_j.trainer.rng import preserve_global_torch_rng, restore_training_rng_state
++from neural_j.trainer.run_spec import (
++    RunSpec,
++    run_spec_from_mapping,
++    validate_run_spec,
++)
++
++
++PREFLIGHT_SCHEMA_VERSION = 1
++RUN_MANIFEST_SCHEMA_VERSION = 1
++SOFT_MEMORY_BUDGET_BYTES = 8 * 1024**3
++
++
++def _is_oom(exc: BaseException) -> bool:
++    return isinstance(exc, torch.cuda.OutOfMemoryError) or (
++        isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
++    )
++
++
++def _release_cuda_cache() -> None:
++    if torch.cuda.is_available():
++        torch.cuda.synchronize()
++        torch.cuda.empty_cache()
++
++
++def _gpu_identity() -> dict[str, object]:
++    if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
++        raise RuntimeError(
++            "GPU preflight requires torch.cuda.is_available() and at least one CUDA device"
++        )
++    completed = subprocess.run(
++        ["nvidia-smi", "--query-gpu=name,uuid,memory.total", "--format=csv,noheader"],
++        check=True,
++        capture_output=True,
++        text=True,
++    )
++    return {
++        "nvidia_smi": completed.stdout.strip().splitlines(),
++        "torch_device_count": torch.cuda.device_count(),
++        "torch_device_name": torch.cuda.get_device_name(0),
++        "torch_version": torch.__version__,
++        "cuda_version": torch.version.cuda,
++    }
++
++
++def _git_identity() -> dict[str, object]:
++    commit = subprocess.run(
++        ["git", "rev-parse", "HEAD"],
++        check=True,
++        capture_output=True,
++        text=True,
++    ).stdout.strip()
++    status = subprocess.run(
++        ["git", "status", "--short"],
++        check=True,
++        capture_output=True,
++        text=True,
++    ).stdout.splitlines()
++    diff = subprocess.run(
++        ["git", "diff", "--binary", "HEAD"],
++        check=True,
++        capture_output=True,
++    ).stdout
++    return {
++        "commit": commit,
++        "worktree_status": status,
++        "tracked_diff_sha256": hashlib.sha256(diff).hexdigest(),
++    }
++
++
++def _metric_peak(metrics: Mapping[str, object], *, label: str) -> int:
++    value = metrics.get("memory/cuda_peak_allocated_bytes")
++    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
++        raise RuntimeError(f"{label} did not report positive CUDA peak memory")
++    return value
++
++
++def _initial_batch(global_batch_size: int) -> int:
++    for candidate in (8, 4, 2, 1):
++        if candidate <= global_batch_size and global_batch_size % candidate == 0:
++            return candidate
++    raise ValueError("global batch has no valid preflight batch in {8,4,2,1}")
++
++
++def _power_of_two_divisor(value: int, *, global_batch_size: int) -> bool:
++    return value > 0 and value & (value - 1) == 0 and global_batch_size % value == 0
++
++
++def _load_parent(
++    cfg: ExperimentConfig,
++    spec: RunSpec,
++) -> dict[str, object] | None:
++    if spec.mode == "fresh":
++        return None
++    path = Path(str(spec.parent_checkpoint)).expanduser().resolve()
++    payload = torch.load(path, map_location="cpu")
++    if not isinstance(payload, dict):
++        raise TypeError("parent checkpoint payload must be a mapping")
++    if payload.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
++        raise ValueError("resume/fork preflight requires a schema-v3 checkpoint")
++    if payload.get("resume_fidelity") != "exact":
++        raise ValueError("resume/fork preflight requires an exact checkpoint")
++    saved_cfg = experiment_config_from_mapping(payload["cfg"])
++    saved_spec = run_spec_from_mapping(payload["run_spec"])
++    completed_step = int(payload["completed_step"])
++    if spec.mode == "resume":
++        assert_resume_compatible(
++            saved_cfg,
++            cfg,
++            saved_run_spec=saved_spec,
++            target_run_spec=spec,
++        )
++    else:
++        assert_fork_compatible(
++            saved_cfg,
++            cfg,
++            completed_step=completed_step,
++            saved_run_spec=saved_spec,
++            target_run_spec=spec,
++        )
++    return payload
++
++
++def _build_probe_components(
++    cfg: ExperimentConfig,
++    spec: RunSpec,
++    parent: dict[str, object] | None,
++):
++    torch.manual_seed(spec.model_init_seed)
++    torch.cuda.manual_seed_all(spec.model_init_seed)
++    components = build_training_components(cfg)
++    completed_step = 0
++    if parent is not None:
++        completed_step = int(parent["completed_step"])
++        load_checkpoint(
++            str(spec.parent_checkpoint),
++            model=components["model"],
++            optimizer=components["optimizer"],
++            cfg=cfg,
++            map_location=components["device"],
++        )
++        restore_training_rng_state(parent["rng_state"], sampler=components["sampler"])
++    return components, completed_step
++
++
++def _train_probe(
++    cfg: ExperimentConfig,
++    spec: RunSpec,
++    parent: dict[str, object] | None,
++    *,
++    device_batch_size: int,
++) -> dict[str, object]:
++    probe_cfg = copy.deepcopy(cfg)
++    probe_cfg.sampler.device_batch_size = device_batch_size
++    components, completed_step = _build_probe_components(probe_cfg, spec, parent)
++    samples: list[dict[str, object]] = []
++    try:
++        for offset in (1, 2):
++            global_step = completed_step + offset
++            set_optimizer_lr_for_step(
++                components["optimizer"], probe_cfg.train, max(1, global_step)
++            )
++            metrics = train_step(
++                cfg=probe_cfg,
++                model=components["model"],
++                benchmark=components["benchmark"],
++                sampler=components["sampler"],
++                backend=components["backend"],
++                driver=components["driver"],
++                optimizer=components["optimizer"],
++            )
++            samples.append(
++                {
++                    "probe_step": offset,
++                    "global_step": global_step,
++                    "peak_allocated_bytes": _metric_peak(metrics, label="train probe"),
++                    "peak_reserved_bytes": metrics["memory/cuda_peak_reserved_bytes"],
++                    "step_seconds": metrics["runtime/train_step_seconds"],
++                }
++            )
++        return {
++            "device_batch_size": device_batch_size,
++            "samples": samples,
++            "stable_peak_allocated_bytes": int(samples[-1]["peak_allocated_bytes"]),
++        }
++    finally:
++        del components
++        _release_cuda_cache()
++
++
++def _validation_probe(
++    cfg: ExperimentConfig,
++    spec: RunSpec,
++    parent: dict[str, object] | None,
++    *,
++    val_device_batch_size: int,
++) -> dict[str, object]:
++    probe_cfg = copy.deepcopy(cfg)
++    probe_cfg.sampler.val_device_batch_size = val_device_batch_size
++    components, completed_step = _build_probe_components(probe_cfg, spec, parent)
++    try:
++        set_optimizer_lr_for_step(
++            components["optimizer"], probe_cfg.train, max(1, completed_step + 1)
++        )
++        train_step(
++            cfg=probe_cfg,
++            model=components["model"],
++            benchmark=components["benchmark"],
++            sampler=components["sampler"],
++            backend=components["backend"],
++            driver=components["driver"],
++            optimizer=components["optimizer"],
++        )
++        periodic = validate(
++            cfg=probe_cfg,
++            model=components["model"],
++            benchmark=components["benchmark"],
++            sampler=components["sampler"],
++            backend=components["backend"],
++            driver=components["driver"],
++            kind="periodic",
++        )
++        final = validate(
++            cfg=probe_cfg,
++            model=components["model"],
++            benchmark=components["benchmark"],
++            sampler=components["sampler"],
++            backend=components["backend"],
++            driver=components["driver"],
++            kind="final",
++        )
++        if probe_cfg.validation.include_full_hessian_final:
++            missing = [field for field in FULL_HESSIAN_FINAL_FIELDS if field not in final]
++            if missing:
++                raise RuntimeError(
++                    "preflight final validation is missing: " + ", ".join(missing)
++                )
++        result = {
++            "val_device_batch_size": val_device_batch_size,
++            "periodic_peak_allocated_bytes": _metric_peak(
++                periodic, label="periodic validation probe"
++            ),
++            "final_peak_allocated_bytes": _metric_peak(
++                final, label="final validation probe"
++            ),
++        }
++        if probe_cfg.validation.include_full_hessian_final:
++            result.update(
++                {
++                    "final_full_hessian_peak_allocated_bytes": int(
++                        final["runtime/validation_full_hessian_peak_allocated_bytes"]
++                    ),
++                    "full_hessian_metrics": {
++                        field: final[field] for field in FULL_HESSIAN_FINAL_FIELDS
++                    },
++                }
++            )
++        return result
++    finally:
++        del components
++        _release_cuda_cache()
++
++
++def run_preflight_for_spec(cfg: ExperimentConfig, spec: RunSpec) -> dict[str, object]:
++    validate_run_spec(spec, require_output=True)
++    if cfg.runtime.device != "cuda":
++        raise ValueError("formal GPU preflight requires runtime.device='cuda'")
++    if cfg.runtime.dtype != "float32" or cfg.runtime.amp:
++        raise ValueError("formal GPU preflight requires float32 with amp=false")
++    if not cfg.runtime.log_peak_memory:
++        raise ValueError("formal GPU preflight requires runtime.log_peak_memory=true")
++    if cfg.sampler.device_batch_size is None or cfg.sampler.val_device_batch_size is None:
++        raise ValueError("preflight requires explicit train and validation device batches")
++    train_global, configured_train = effective_train_batch_sizes(cfg)
++    val_global, configured_val = effective_val_batch_sizes(cfg)
++    if not _power_of_two_divisor(configured_train, global_batch_size=train_global):
++        raise ValueError("configured train device batch must be a power of two divisor")
++    if not _power_of_two_divisor(configured_val, global_batch_size=val_global):
++        raise ValueError("configured validation device batch must be a power of two divisor")
++    if not spec.preflight_file:
++        raise ValueError("RunSpec.preflight_file is required")
++
++    parent = _load_parent(cfg, spec)
++    gpu = _gpu_identity()
++    git = _git_identity()
++    start_batch = _initial_batch(train_global)
++    with preserve_global_torch_rng():
++        full_path_batch_one_failed = False
++        if cfg.derivative.time_block_size is not None:
++            full_path_cfg = copy.deepcopy(cfg)
++            full_path_cfg.derivative.time_block_size = None
++            try:
++                _train_probe(
++                    full_path_cfg,
++                    spec,
++                    parent,
++                    device_batch_size=1,
++                )
++            except BaseException as exc:
++                if not _is_oom(exc):
++                    raise
++                full_path_batch_one_failed = True
++                _release_cuda_cache()
++            else:
++                raise ValueError(
++                    "derivative.time_block_size is allowed only after a full-path B=1 OOM"
++                )
++        start_probe = None
++        failures: list[dict[str, object]] = []
++        candidate = start_batch
++        while candidate >= 1:
++            try:
++                start_probe = _train_probe(
++                    cfg,
++                    spec,
++                    parent,
++                    device_batch_size=candidate,
++                )
++                break
++            except BaseException as exc:
++                if not _is_oom(exc):
++                    raise
++                failures.append(
++                    {"phase": "initial_train", "batch": candidate, "error": type(exc).__name__}
++                )
++                candidate //= 2
++                _release_cuda_cache()
++        if start_probe is None:
++            raise RuntimeError("full-path training failed at device batch 1")
++        measured_batch = int(start_probe["device_batch_size"])
++        measured_peak = int(start_probe["stable_peak_allocated_bytes"])
++        raw_estimate = measured_batch * SOFT_MEMORY_BUDGET_BYTES / measured_peak
++        recommended = 1
++        while (
++            recommended * 2 <= min(train_global, math.floor(raw_estimate))
++            and train_global % (recommended * 2) == 0
++        ):
++            recommended *= 2
++
++        confirmed_train = _train_probe(
++            cfg,
++            spec,
++            parent,
++            device_batch_size=configured_train,
++        )
++        if int(confirmed_train["stable_peak_allocated_bytes"]) > SOFT_MEMORY_BUDGET_BYTES:
++            raise RuntimeError("configured train device batch exceeds the 8 GiB soft budget")
++        confirmed_validation = _validation_probe(
++            cfg,
++            spec,
++            parent,
++            val_device_batch_size=configured_val,
++        )
++        if max(
++            int(confirmed_validation["periodic_peak_allocated_bytes"]),
++            int(confirmed_validation["final_peak_allocated_bytes"]),
++        ) > SOFT_MEMORY_BUDGET_BYTES:
++            raise RuntimeError(
++                "configured validation device batch exceeds the 8 GiB soft budget"
++            )
++
++    artifact = {
++        "schema_version": PREFLIGHT_SCHEMA_VERSION,
++        "config": cfg.to_dict(),
++        "run_spec": spec.to_dict(),
++        "gpu": gpu,
++        "git": git,
++        "command": list(sys.argv),
++        "start_train_device_batch_size": start_batch,
++        "stable_train_steps": 2,
++        "soft_memory_budget_bytes": SOFT_MEMORY_BUDGET_BYTES,
++        "raw_estimated_train_device_batch_size": raw_estimate,
++        "recommended_train_device_batch_size": recommended,
++        "selected_train_device_batch_size": configured_train,
++        "selected_val_device_batch_size": configured_val,
++        "train_candidate_confirmed": True,
++        "validation_candidate_confirmed": True,
++        "final_validation_confirmed": True,
++        "final_full_hessian_confirmed": (
++            True if cfg.validation.include_full_hessian_final else None
++        ),
++        "preflight_rng_isolated": True,
++        "full_path_batch_one_failed": full_path_batch_one_failed,
++        "start_train_probe": start_probe,
++        "confirmed_train_probe": confirmed_train,
++        "confirmed_validation_probe": confirmed_validation,
++        "failures": failures,
++    }
++    path = Path(spec.preflight_file).expanduser().resolve()
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(
++        json.dumps(artifact, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
++        encoding="utf-8",
++    )
++    if spec.manifest_file is not None:
++        digest = hashlib.sha256(path.read_bytes()).hexdigest()
++        manifest_path = Path(spec.manifest_file).expanduser().resolve()
++        manifest_path.parent.mkdir(parents=True, exist_ok=True)
++        manifest_path.write_text(
++            json.dumps(
++                {
++                    "schema_version": RUN_MANIFEST_SCHEMA_VERSION,
++                    "model_init_seed": spec.model_init_seed,
++                    "config": cfg.to_dict(),
++                    "run_spec": spec.to_dict(),
++                    "preflight_file": str(path),
++                    "preflight_sha256": digest,
++                    "gpu": gpu,
++                    "git": git,
++                    "command": list(sys.argv),
++                },
++                indent=2,
++                ensure_ascii=False,
++                sort_keys=True,
++            )
++            + "\n",
++            encoding="utf-8",
++        )
++    return artifact
++
++
++def validate_preflight_for_execution(cfg: ExperimentConfig, spec: RunSpec) -> None:
++    if spec.preflight_file is None:
++        return
++    path = Path(spec.preflight_file).expanduser().resolve()
++    raw = json.loads(path.read_text(encoding="utf-8"))
++    if raw.get("schema_version") != PREFLIGHT_SCHEMA_VERSION:
++        raise ValueError("preflight schema_version is not current")
++    if raw.get("config") != cfg.to_dict():
++        raise ValueError("preflight config snapshot differs from execution config")
++    if raw.get("run_spec") != spec.to_dict():
++        raise ValueError("preflight RunSpec snapshot differs from execution RunSpec")
++    for field in (
++        "train_candidate_confirmed",
++        "validation_candidate_confirmed",
++        "final_validation_confirmed",
++        "preflight_rng_isolated",
++    ):
++        if raw.get(field) is not True:
++            raise ValueError(f"preflight did not confirm {field}")
++    if (
++        cfg.validation.include_full_hessian_final
++        and raw.get("final_full_hessian_confirmed") is not True
++    ):
++        raise ValueError("preflight did not confirm final_full_hessian_confirmed")
++    if cfg.derivative.time_block_size is not None and raw.get(
++        "full_path_batch_one_failed"
++    ) is not True:
++        raise ValueError("time_block_size lacks recorded full-path B=1 OOM evidence")
++    if spec.manifest_file is not None:
++        manifest_path = Path(spec.manifest_file).expanduser().resolve()
++        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
++        if manifest.get("schema_version") != RUN_MANIFEST_SCHEMA_VERSION:
++            raise ValueError("run manifest schema_version is not current")
++        if manifest.get("config") != cfg.to_dict() or manifest.get(
++            "run_spec"
++        ) != spec.to_dict():
++            raise ValueError("run manifest snapshot differs from execution inputs")
++        if manifest.get("model_init_seed") != spec.model_init_seed:
++            raise ValueError("run manifest model_init_seed differs from RunSpec")
++        if manifest.get("preflight_sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
++            raise ValueError("run manifest preflight hash differs from the artifact")
++
++
++__all__ = [
++    "PREFLIGHT_SCHEMA_VERSION",
++    "RUN_MANIFEST_SCHEMA_VERSION",
++    "SOFT_MEMORY_BUDGET_BYTES",
++    "run_preflight_for_spec",
++    "validate_preflight_for_execution",
++]
+diff --git a/scripts/run_d100_three_group_suite.py b/scripts/run_d100_three_group_suite.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fccff22607925149e29faff3e85ce167402e085
+--- /dev/null
++++ b/scripts/run_d100_three_group_suite.py
+@@ -0,0 +1,1853 @@
++from __future__ import annotations
++
++import argparse
++import copy
++import csv
++import gc
++import hashlib
++import json
++import math
++import os
++import shlex
++import shutil
++import statistics
++import subprocess
++import sys
++import time
++from dataclasses import asdict, dataclass
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Sequence
++
++import torch
++import yaml
++
++from neural_j.benchmark.case_store import (
++    GBrownianCase,
++    generate_g_brownian_case,
++    load_case,
++    save_case,
++)
++from neural_j.config.registry import build_benchmark, build_model
++from neural_j.config.schema import ExperimentConfig, LearningRateChange
++from neural_j.evaluator.path_bank import (
++    generate_union_grid_path_banks,
++    load_path_bank,
++    sha256_file,
++)
++from neural_j.trainer.run_spec import RunSpec
++
++
++SUITE_SCHEMA_VERSION = 1
++SUITE_ID_PREFIX = "d100_three_group"
++VALIDATION_PATHS = 2048
++TEST_PATHS = 4096
++TEST_SEED = 20260801
++TARGET_N = (100, 140, 200, 280, 400)
++CHECKPOINT_FREQUENCY = 100
++GROUP_1_AND_3_STEPS = 4000
++GROUP_2_STEPS = 5000
++PDE_SOLUTION_SEEDS = {
++    "r1": 20260709,
++    "r2": 20260710,
++    "r3": 20260711,
++}
++REPLICATES = {
++    "r1": (20260711, 20260721, 20260731),
++    "r2": (20260712, 20260722, 20260732),
++    "r3": (20260713, 20260723, 20260733),
++}
++IMPLEMENTATION_PATHS = (
++    "neural_j/trainer/preflight.py",
++    "neural_j/evaluator/path_bank.py",
++    "neural_j/evaluator/checkpoint_selection.py",
++    "neural_j/evaluator/fixed_bank_preflight.py",
++    "neural_j/evaluator/held_out_test.py",
++    "scripts/run_d100_three_group_suite.py",
++)
++
++
++@dataclass(frozen=True)
++class Workload:
++    group: str
++    workload_id: str
++    relative_dir: str
++    replicate: str
++    model_mode: str
++    space_time_ansatz: str
++    terminal_mode: str
++    N: int
++    alpha: float
++    lambda_E: float
++    lambda_G: float
++
++
++def workload_matrix() -> list[Workload]:
++    alpha_quarter = 0.25
++    workloads = [
++        Workload(
++            "group1_modes",
++            "g1_time_plain_exact",
++            "group1_modes/g1_time_plain_exact",
++            "r1",
++            "time_layers",
++            "plain",
++            "exact_terminal",
++            100,
++            alpha_quarter,
++            0.0,
++            0.0,
++        ),
++        Workload(
++            "group1_modes",
++            "g1_st_plain_exact",
++            "group1_modes/g1_st_plain_exact",
++            "r1",
++            "space_time",
++            "plain",
++            "exact_terminal",
++            100,
++            alpha_quarter,
++            0.0,
++            0.0,
++        ),
++        Workload(
++            "group1_modes",
++            "g1_st_plain_network",
++            "group1_modes/g1_st_plain_network",
++            "r1",
++            "space_time",
++            "plain",
++            "network_terminal",
++            100,
++            alpha_quarter,
++            1.0,
++            1.0,
++        ),
++        Workload(
++            "group1_modes",
++            "g1_st_hard_exact",
++            "group1_modes/g1_st_hard_exact",
++            "r1",
++            "space_time",
++            "hard_terminal",
++            "exact_terminal",
++            100,
++            alpha_quarter,
++            0.0,
++            0.0,
++        ),
++    ]
++    for N in TARGET_N:
++        for replicate in REPLICATES:
++            workloads.append(
++                Workload(
++                    "group2_n",
++                    f"g2_n{N}_{replicate}",
++                    f"group2_n/N{N}/{replicate}",
++                    replicate,
++                    "space_time",
++                    "hard_terminal",
++                    "exact_terminal",
++                    N,
++                    alpha_quarter,
++                    0.0,
++                    0.0,
++                )
++            )
++    alphas = (
++        ("inv_2sqrt2d", 1.0 / (2.0 * math.sqrt(200.0))),
++        ("inv_sqrtd", 0.1),
++        ("0p25", 0.25),
++        ("0p45", 0.45),
++    )
++    for label, alpha in alphas:
++        workloads.append(
++            Workload(
++                "group3_alpha",
++                f"g3_alpha_{label}",
++                f"group3_alpha/{label}",
++                "r1",
++                "space_time",
++                "hard_terminal",
++                "exact_terminal",
++                100,
++                alpha,
++                0.0,
++                0.0,
++            )
++        )
++    if len(workloads) != 23:
++        raise AssertionError("d100 suite must contain exactly 23 workloads")
++    return workloads
++
++
++def _write_json(path: Path, value: object) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
++    temporary.write_text(
++        json.dumps(
++            value,
++            indent=2,
++            ensure_ascii=False,
++            sort_keys=True,
++            allow_nan=False,
++        )
++        + "\n",
++        encoding="utf-8",
++    )
++    os.replace(temporary, path)
++
++
++def _write_yaml(path: Path, value: object) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
++    temporary.write_text(
++        yaml.safe_dump(value, sort_keys=False, allow_unicode=True),
++        encoding="utf-8",
++    )
++    os.replace(temporary, path)
++
++
++def _git_text(repo: Path, *args: str) -> str:
++    return subprocess.run(
++        ("git", *args),
++        cwd=repo,
++        check=True,
++        capture_output=True,
++        text=True,
++    ).stdout.strip()
++
++
++def _worktree_sha256(repo: Path) -> str:
++    completed = subprocess.run(
++        ("git", "diff", "--binary", "HEAD"),
++        cwd=repo,
++        check=True,
++        capture_output=True,
++    )
++    return hashlib.sha256(completed.stdout).hexdigest()
++
++
++def _case_label(workload: Workload) -> str:
++    if workload.group == "group2_n" and workload.replicate != "r1":
++        return f"alpha_0p25_seed_{PDE_SOLUTION_SEEDS[workload.replicate]}"
++    if workload.alpha == 0.25:
++        return "alpha_0p25"
++    if workload.alpha == 0.1:
++        return "alpha_0p1"
++    if workload.alpha == 0.45:
++        return "alpha_0p45"
++    return "alpha_inv_2sqrt2d"
++
++
++def _case_artifact(
++    path: Path,
++    case: GBrownianCase,
++    *,
++    pde_solution_seed: int,
++) -> dict[str, object]:
++    return {
++        "path": str(path.resolve()),
++        "sha256": sha256_file(path),
++        "fingerprint": case.fingerprint,
++        "diagonal_abs_coefficient": case.diagonal_abs_coefficient,
++        "pde_solution_seed": pde_solution_seed,
++    }
++
++
++def _build_cases(suite_dir: Path) -> dict[str, dict[str, object]]:
++    cases_dir = suite_dir / "cases"
++    cases_dir.mkdir(parents=True, exist_ok=True)
++    base = generate_g_brownian_case(
++        d=100,
++        num_modes=2,
++        seed=20260709,
++        phase_min_abs_sin=0.1,
++        diagonal_abs_coefficient=0.25,
++        dtype=torch.float64,
++    )
++    coefficients = {
++        "alpha_inv_2sqrt2d": 1.0 / (2.0 * math.sqrt(200.0)),
++        "alpha_0p1": 0.1,
++        "alpha_0p25": 0.25,
++        "alpha_0p45": 0.45,
++    }
++    result: dict[str, dict[str, object]] = {}
++    for label, coefficient in coefficients.items():
++        case = GBrownianCase(
++            w=base.w.clone(),
++            b=base.b.clone(),
++            v=base.v.clone(),
++            diagonal_abs_coefficient=coefficient,
++        )
++        path = (cases_dir / f"{label}.json").resolve()
++        save_case(case, path)
++        result[label] = _case_artifact(
++            path,
++            case,
++            pde_solution_seed=PDE_SOLUTION_SEEDS["r1"],
++        )
++    for replicate in ("r2", "r3"):
++        seed = PDE_SOLUTION_SEEDS[replicate]
++        case = generate_g_brownian_case(
++            d=100,
++            num_modes=2,
++            seed=seed,
++            phase_min_abs_sin=0.1,
++            diagonal_abs_coefficient=0.25,
++            dtype=torch.float64,
++        )
++        label = f"alpha_0p25_seed_{seed}"
++        path = (cases_dir / f"{label}.json").resolve()
++        save_case(case, path)
++        result[label] = _case_artifact(
++            path,
++            case,
++            pde_solution_seed=seed,
++        )
++    return result
++
++
++def _enrich_path_banks(
++    raw: dict[int, dict[str, object]],
++    *,
++    split: str,
++    paths: int,
++) -> dict[str, dict[str, object]]:
++    result: dict[str, dict[str, object]] = {}
++    for N, artifact in sorted(raw.items()):
++        batch, metadata = load_path_bank(
++            artifact["path"],
++            expected_split=split,
++            expected_paths=paths,
++            expected_N=N,
++            expected_d=100,
++            expected_T=1.0,
++        )
++        result[str(N)] = metadata
++        del batch
++        gc.collect()
++    return result
++
++
++def _build_path_banks(suite_dir: Path) -> dict[str, object]:
++    root = suite_dir / "path_banks"
++    validations: dict[str, object] = {}
++    for replicate, (_, _, val_seed) in REPLICATES.items():
++        print(f"generating validation path banks for {replicate}", flush=True)
++        raw = generate_union_grid_path_banks(
++            root / f"validation_{replicate}",
++            split="validation",
++            seed=val_seed,
++            path_count=VALIDATION_PATHS,
++            d=100,
++            T=1.0,
++            x0=0.0,
++            target_N=TARGET_N,
++        )
++        validations[replicate] = _enrich_path_banks(
++            raw,
++            split="validation",
++            paths=VALIDATION_PATHS,
++        )
++        del raw
++        gc.collect()
++    print("generating held-out test path banks", flush=True)
++    test_raw = generate_union_grid_path_banks(
++        root / "test",
++        split="test",
++        seed=TEST_SEED,
++        path_count=TEST_PATHS,
++        d=100,
++        T=1.0,
++        x0=0.0,
++        target_N=TARGET_N,
++    )
++    tests = _enrich_path_banks(test_raw, split="test", paths=TEST_PATHS)
++    del test_raw
++    gc.collect()
++    return {
++        "union_grid_N": 2800,
++        "validation": validations,
++        "test": tests,
++    }
++
++
++def _config_for_workload(
++    workload: Workload,
++    *,
++    case_file: str,
++    device_batch_size: int = 8,
++) -> ExperimentConfig:
++    model_seed, train_seed, val_seed = REPLICATES[workload.replicate]
++    del model_seed
++    cfg = ExperimentConfig()
++    cfg.pde.benchmark = "g_brownian"
++    cfg.pde.d = 100
++    cfg.pde.T = 1.0
++    cfg.pde.x0 = 0.0
++    cfg.pde.case_file = case_file
++    cfg.pde.case_seed = None
++    cfg.pde.num_modes = None
++    cfg.pde.phase_min_abs_sin = None
++    cfg.pde.diagonal_abs_coefficient = workload.alpha
++    cfg.grid.N = workload.N
++    cfg.sampler.global_batch_size = 256
++    cfg.sampler.device_batch_size = device_batch_size
++    cfg.sampler.val_global_batch_size = VALIDATION_PATHS
++    cfg.sampler.val_device_batch_size = device_batch_size
++    cfg.sampler.train_seed = train_seed
++    cfg.sampler.val_seed = val_seed
++    cfg.model.mode = workload.model_mode
++    cfg.model.space_time_ansatz = workload.space_time_ansatz
++    cfg.model.time_layer_layout = "batched"
++    cfg.model.initial_layer_mode = "fixed_jet"
++    cfg.model.hidden_layers = 3
++    cfg.model.width = 64
++    cfg.model.activation = "centered_softplus"
++    cfg.model.use_batch_mixing_layers = False
++    cfg.derivative.backend = "func"
++    cfg.derivative.driver_z_channel = "none"
++    cfg.derivative.driver_hessian_channel = "diagonal_full"
++    cfg.derivative.loss_trace_channel = "diagonal_full_trace"
++    cfg.derivative.coordinate_chunk = None
++    cfg.derivative.time_block_size = None
++    cfg.loss.terminal_mode = workload.terminal_mode
++    cfg.loss.lambda_E = workload.lambda_E
++    cfg.loss.lambda_G = workload.lambda_G
++    cfg.train.optimizer = "adam"
++    cfg.train.lr = 0.001
++    if workload.group == "group2_n":
++        cfg.train.steps = GROUP_2_STEPS
++        cfg.train.lr_schedule = [
++            LearningRateChange(start_step=2001, lr=0.0003),
++            LearningRateChange(start_step=3501, lr=0.0001),
++        ]
++    else:
++        cfg.train.steps = GROUP_1_AND_3_STEPS
++        cfg.train.lr_schedule = [
++            LearningRateChange(start_step=2001, lr=0.0003),
++            LearningRateChange(start_step=3001, lr=0.0001),
++        ]
++    cfg.train.grad_clip = None
++    cfg.validation.frequency = 0
++    cfg.validation.include_full_hessian_final = False
++    cfg.runtime.device = "cuda"
++    cfg.runtime.dtype = "float32"
++    cfg.runtime.amp = False
++    cfg.runtime.log_peak_memory = True
++    cfg.unsafe.allow_elu = False
++    cfg.unsafe.allow_relu = False
++    return cfg
++
++
++def _model_identity(cfg: ExperimentConfig, *, model_init_seed: int) -> dict[str, object]:
++    cpu_cfg = copy.deepcopy(cfg)
++    cpu_cfg.runtime.device = "cpu"
++    cpu_cfg.runtime.log_peak_memory = False
++    torch.manual_seed(model_init_seed)
++    benchmark = build_benchmark(cpu_cfg, device=torch.device("cpu"), dtype=torch.float32)
++    model = build_model(cpu_cfg, benchmark=benchmark).to(dtype=torch.float32)
++    digest = hashlib.sha256()
++    parameter_count = 0
++    for parameter in model.parameters():
++        value = parameter.detach().cpu().contiguous()
++        parameter_count += value.numel()
++        digest.update(str(tuple(value.shape)).encode("ascii"))
++        digest.update(value.numpy().tobytes(order="C"))
++    return {
++        "parameter_count": parameter_count,
++        "parameter_tensor_sha256": digest.hexdigest(),
++    }
++
++
++def _prepare_workload_entry(
++    workload: Workload,
++    *,
++    suite: Path,
++    cases: dict[str, dict[str, object]],
++    path_banks: dict[str, object],
++) -> dict[str, object]:
++    directory = (suite / workload.relative_dir).resolve()
++    directory.mkdir(parents=True, exist_ok=True)
++    case = cases[_case_label(workload)]
++    cfg = _config_for_workload(workload, case_file=str(case["path"]))
++    model_init_seed = REPLICATES[workload.replicate][0]
++    spec = RunSpec(
++        mode="fresh",
++        model_init_seed=model_init_seed,
++        checkpoint_frequency=CHECKPOINT_FREQUENCY,
++        parent_checkpoint=None,
++        output_dir=str(directory / "run"),
++        preflight_file=str(directory / "preflight.json"),
++        manifest_file=str(directory / "launch_manifest.json"),
++    )
++    config_path = directory / "config.yaml"
++    run_spec_path = directory / "run_spec.yaml"
++    _write_yaml(config_path, cfg.to_dict())
++    _write_yaml(run_spec_path, spec.to_dict())
++    identity = _model_identity(cfg, model_init_seed=model_init_seed)
++    return {
++        **asdict(workload),
++        "directory": str(directory),
++        "config_file": str(config_path),
++        "run_spec_file": str(run_spec_path),
++        "case": case,
++        "validation_path_bank": path_banks["validation"][workload.replicate][
++            str(workload.N)
++        ],
++        "test_path_bank": path_banks["test"][str(workload.N)],
++        "pde_solution_seed": PDE_SOLUTION_SEEDS[workload.replicate],
++        "model_init_seed": model_init_seed,
++        **identity,
++        "status": "prepared",
++    }
++
++
++def _group2_parameter_hashes(
++    entries: list[dict[str, object]],
++) -> dict[str, str]:
++    result: dict[str, str] = {}
++    for replicate in REPLICATES:
++        hashes = {
++            str(entry["parameter_tensor_sha256"])
++            for entry in entries
++            if entry["group"] == "group2_n" and entry["replicate"] == replicate
++        }
++        if len(hashes) != 1:
++            raise RuntimeError(
++                f"group-2 initial parameters differ across N for {replicate}"
++            )
++        result[replicate] = next(iter(hashes))
++    return result
++
++
++def prepare_suite(suite_dir: Path, *, repo: Path) -> Path:
++    suite = suite_dir.expanduser().resolve()
++    if suite.exists() and any(suite.iterdir()):
++        raise FileExistsError(f"suite directory must be absent or empty: {suite}")
++    suite.mkdir(parents=True, exist_ok=True)
++    cases = _build_cases(suite)
++    path_banks = _build_path_banks(suite)
++    entries = [
++        _prepare_workload_entry(
++            workload,
++            suite=suite,
++            cases=cases,
++            path_banks=path_banks,
++        )
++        for workload in workload_matrix()
++    ]
++
++    g1_hashes = {
++        entry["parameter_tensor_sha256"]
++        for entry in entries
++        if entry["workload_id"] in {
++            "g1_st_plain_exact",
++            "g1_st_plain_network",
++            "g1_st_hard_exact",
++        }
++    }
++    if len(g1_hashes) != 1:
++        raise RuntimeError("group-1 space-time initial parameters are not identical")
++    group2_fairness = _group2_parameter_hashes(entries)
++    manifest = {
++        "schema_version": SUITE_SCHEMA_VERSION,
++        "suite_id": suite.name,
++        "created_at_utc": datetime.now(timezone.utc).isoformat(),
++        "experiment_plan": str((repo / "docs/d100_three_group_experiment_plan.md").resolve()),
++        "training_contract": str((repo / "docs/training_runs.md").resolve()),
++        "git_commit": _git_text(repo, "rev-parse", "HEAD"),
++        "git_worktree_diff_sha256": _worktree_sha256(repo),
++        "implementation_sha256": {
++            path: sha256_file(repo / path) for path in IMPLEMENTATION_PATHS
++        },
++        "python": sys.version,
++        "torch_version": torch.__version__,
++        "cuda_version": torch.version.cuda,
++        "cases": cases,
++        "path_banks": path_banks,
++        "fairness": {
++            "group1_space_time_parameter_tensor_sha256": next(iter(g1_hashes)),
++            "group2_parameter_tensor_sha256_by_replicate": group2_fairness,
++        },
++        "workloads": entries,
++    }
++    manifest_path = suite / "suite_manifest.json"
++    _write_json(manifest_path, manifest)
++    return manifest_path
++
++
++def _stream_command(command: list[str], *, repo: Path, log_path: Path) -> float:
++    log_path.parent.mkdir(parents=True, exist_ok=True)
++    print("$ " + shlex.join(command), flush=True)
++    started = time.perf_counter()
++    with log_path.open("w", encoding="utf-8") as log:
++        process = subprocess.Popen(
++            command,
++            cwd=repo,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.STDOUT,
++            text=True,
++            bufsize=1,
++        )
++        assert process.stdout is not None
++        for line in process.stdout:
++            log.write(line)
++            log.flush()
++            print(line, end="", flush=True)
++        return_code = process.wait()
++    wall = time.perf_counter() - started
++    if return_code != 0:
++        raise RuntimeError(
++            f"command failed with exit code {return_code}; see {log_path}"
++        )
++    return wall
++
++
++def _load_manifest(suite: Path) -> dict[str, object]:
++    value = json.loads((suite / "suite_manifest.json").read_text(encoding="utf-8"))
++    if value.get("schema_version") != SUITE_SCHEMA_VERSION:
++        raise ValueError("unsupported d100 suite manifest")
++    return value
++
++
++def _group2_reset_targets(suite: Path) -> tuple[Path, ...]:
++    return (
++        suite / "group2_n",
++        suite / "summary",
++        suite / "analysis" / "group2_loss",
++        suite / "diagnostics",
++    )
++
++
++def _validate_group2_reset_manifest(manifest: dict[str, object]) -> None:
++    expected = {
++        workload.workload_id
++        for workload in workload_matrix()
++        if workload.group == "group2_n"
++    }
++    actual = {
++        str(entry["workload_id"])
++        for entry in manifest["workloads"]
++        if entry["group"] == "group2_n"
++    }
++    if actual != expected:
++        raise RuntimeError(
++            "suite manifest Group 2 workloads differ from the current 15-run matrix"
++        )
++    path_banks = manifest.get("path_banks", {})
++    if set(path_banks.get("validation", {})) != set(REPLICATES):
++        raise RuntimeError("suite manifest lacks the three validation path-bank families")
++    if set(path_banks.get("test", {})) != {str(N) for N in TARGET_N}:
++        raise RuntimeError("suite manifest lacks the five held-out test path banks")
++
++
++def _group2_cases_for_existing_suite(
++    suite: Path,
++    manifest: dict[str, object],
++) -> dict[str, dict[str, object]]:
++    cases_dir = suite / "cases"
++    cases_dir.mkdir(parents=True, exist_ok=True)
++    cases = {
++        str(label): dict(artifact)
++        for label, artifact in manifest["cases"].items()
++    }
++    if "alpha_0p25" not in cases:
++        raise RuntimeError("suite manifest lacks the seed-20260709 alpha=0.25 case")
++    base_artifact = cases["alpha_0p25"]
++    base_path = Path(str(base_artifact["path"]))
++    if not base_path.is_file():
++        raise FileNotFoundError(base_path)
++    if sha256_file(base_path) != base_artifact["sha256"]:
++        raise RuntimeError("existing alpha=0.25 case no longer matches its manifest hash")
++    base_case = load_case(base_path)
++    expected_base = generate_g_brownian_case(
++        d=100,
++        num_modes=2,
++        seed=PDE_SOLUTION_SEEDS["r1"],
++        phase_min_abs_sin=0.1,
++        diagonal_abs_coefficient=0.25,
++        dtype=torch.float64,
++    )
++    if base_case.fingerprint != expected_base.fingerprint:
++        raise RuntimeError("existing alpha=0.25 case is not the seed-20260709 case")
++    for artifact in cases.values():
++        artifact.setdefault("pde_solution_seed", PDE_SOLUTION_SEEDS["r1"])
++    for replicate in ("r2", "r3"):
++        seed = PDE_SOLUTION_SEEDS[replicate]
++        case = generate_g_brownian_case(
++            d=100,
++            num_modes=2,
++            seed=seed,
++            phase_min_abs_sin=0.1,
++            diagonal_abs_coefficient=0.25,
++            dtype=torch.float64,
++        )
++        label = f"alpha_0p25_seed_{seed}"
++        path = (cases_dir / f"{label}.json").resolve()
++        save_case(case, path)
++        cases[label] = _case_artifact(
++            path,
++            case,
++            pde_solution_seed=seed,
++        )
++    return cases
++
++
++def _manifest_backup_path(suite: Path) -> Path:
++    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
++    candidate = suite / f"suite_manifest.before_group2_rerun_{timestamp}.json"
++    counter = 2
++    while candidate.exists():
++        candidate = suite / (
++            f"suite_manifest.before_group2_rerun_{timestamp}_{counter}.json"
++        )
++        counter += 1
++    return candidate
++
++
++def reset_group2_for_rerun(
++    suite_dir: Path,
++    *,
++    repo: Path,
++    confirm_delete_old_group2: bool,
++) -> Path:
++    suite = suite_dir.expanduser().resolve()
++    manifest = _load_manifest(suite)
++    _validate_group2_reset_manifest(manifest)
++    targets = _group2_reset_targets(suite)
++    if not confirm_delete_old_group2:
++        print("Preview only; the following stale Group 2 paths would be deleted:")
++        for target in targets:
++            state = "present" if target.exists() else "absent"
++            print(f"  [{state}] {target}")
++        print("The path banks and Group 1/3 artifacts would be retained.")
++        return suite / "suite_manifest.json"
++
++    cases = _group2_cases_for_existing_suite(suite, manifest)
++    backup = _manifest_backup_path(suite)
++    shutil.copy2(suite / "suite_manifest.json", backup)
++    for target in targets:
++        if target.is_dir():
++            shutil.rmtree(target)
++        elif target.exists():
++            target.unlink()
++    analysis_dir = suite / "analysis"
++    if analysis_dir.is_dir() and not any(analysis_dir.iterdir()):
++        analysis_dir.rmdir()
++
++    workloads_by_id = {workload.workload_id: workload for workload in workload_matrix()}
++    entries: list[dict[str, object]] = []
++    for old_entry in manifest["workloads"]:
++        if old_entry["group"] != "group2_n":
++            old_entry.setdefault("pde_solution_seed", PDE_SOLUTION_SEEDS["r1"])
++            entries.append(old_entry)
++            continue
++        workload = workloads_by_id[str(old_entry["workload_id"])]
++        entries.append(
++            _prepare_workload_entry(
++                workload,
++                suite=suite,
++                cases=cases,
++                path_banks=manifest["path_banks"],
++            )
++        )
++    manifest["workloads"] = entries
++    manifest["cases"] = cases
++    manifest.setdefault("fairness", {})[
++        "group2_parameter_tensor_sha256_by_replicate"
++    ] = _group2_parameter_hashes(entries)
++    revision = {
++        "schema_version": 1,
++        "scope": "group2_n",
++        "prepared_at_utc": datetime.now(timezone.utc).isoformat(),
++        "reason": "fresh rerun with 5000 steps and distinct PDE solution seeds",
++        "previous_manifest_backup": str(backup),
++        "deleted_paths": [str(path) for path in targets],
++        "pde_solution_seeds": PDE_SOLUTION_SEEDS,
++        "training_contract": {
++            "steps": GROUP_2_STEPS,
++            "checkpoint_frequency": CHECKPOINT_FREQUENCY,
++            "expected_candidate_count": GROUP_2_STEPS // CHECKPOINT_FREQUENCY,
++            "lr": 0.001,
++            "lr_schedule": [
++                {"start_step": 2001, "lr": 0.0003},
++                {"start_step": 3501, "lr": 0.0001},
++            ],
++        },
++        "git_commit": _git_text(repo, "rev-parse", "HEAD"),
++        "git_worktree_diff_sha256": _worktree_sha256(repo),
++        "implementation_sha256": {
++            path: sha256_file(repo / path) for path in IMPLEMENTATION_PATHS
++        },
++        "experiment_plan_sha256": sha256_file(
++            repo / "docs/d100_three_group_experiment_plan.md"
++        ),
++    }
++    manifest.setdefault("scope_revisions", []).append(revision)
++    _write_json(suite / "suite_manifest.json", manifest)
++    receipt = suite / "group2_rerun_reset.json"
++    _write_json(
++        receipt,
++        {
++            **revision,
++            "manifest": str(suite / "suite_manifest.json"),
++            "group2_status": "prepared",
++            "group2_workload_count": 15,
++            "retained_groups": ["group1_modes", "group3_alpha"],
++            "retained_path_banks": True,
++        },
++    )
++    return receipt
++
++
++def _archive(path: Path, suffix: str) -> None:
++    if path.exists():
++        destination = path.with_name(f"{path.stem}_{suffix}{path.suffix}")
++        counter = 2
++        while destination.exists():
++            destination = path.with_name(
++                f"{path.stem}_{suffix}_{counter}{path.suffix}"
++            )
++            counter += 1
++        path.rename(destination)
++
++
++def _set_device_batch(config_file: Path, batch: int) -> None:
++    raw = yaml.safe_load(config_file.read_text(encoding="utf-8"))
++    raw["sampler"]["device_batch_size"] = batch
++    raw["sampler"]["val_device_batch_size"] = batch
++    _write_yaml(config_file, raw)
++
++
++def _expected_checkpoint_steps(
++    config: dict[str, object],
++    run_spec: dict[str, object],
++) -> list[int]:
++    train_steps = int(config["train"]["steps"])
++    frequency = int(run_spec["checkpoint_frequency"])
++    if train_steps <= 0 or frequency <= 0 or train_steps % frequency != 0:
++        raise RuntimeError(
++            "formal d100 workloads require positive steps exactly divisible by "
++            "checkpoint_frequency"
++        )
++    return list(range(frequency, train_steps + 1, frequency))
++
++
++def _expected_lr(train_config: dict[str, object], step: int) -> float:
++    result = float(train_config["lr"])
++    for change in train_config.get("lr_schedule", []):
++        if step >= int(change["start_step"]):
++            result = float(change["lr"])
++    return result
++
++
++def _command_failed_for_capacity(log_path: Path) -> bool:
++    text = log_path.read_text(encoding="utf-8").lower()
++    return "out of memory" in text or "exceeds the 8 gib soft budget" in text
++
++
++def _preflight_workload(
++    entry: dict[str, object],
++    *,
++    repo: Path,
++) -> tuple[float, int, list[dict[str, object]]]:
++    directory = Path(entry["directory"])
++    config_file = Path(entry["config_file"])
++    run_spec_file = Path(entry["run_spec_file"])
++    preflight_file = directory / "preflight.json"
++    launch_manifest = directory / "launch_manifest.json"
++    test_preflight = directory / "test_preflight.json"
++    attempts: list[dict[str, object]] = []
++    successful_wall = 0.0
++    candidate = int(yaml.safe_load(config_file.read_text())["sampler"]["device_batch_size"])
++    capacity_established = False
++    while candidate >= 1:
++        _set_device_batch(config_file, candidate)
++        log_path = directory / f"preflight_B{candidate}.log"
++        try:
++            wall = _stream_command(
++                [
++                    sys.executable,
++                    "-m",
++                    "neural_j.trainer.run",
++                    "preflight",
++                    "--config",
++                    str(config_file),
++                    "--run-spec",
++                    str(run_spec_file),
++                ],
++                repo=repo,
++                log_path=log_path,
++            )
++        except RuntimeError:
++            attempts.append(
++                {"candidate": candidate, "phase": "generic", "status": "failed"}
++            )
++            if not _command_failed_for_capacity(log_path):
++                raise
++            candidate //= 2
++            continue
++        successful_wall += wall
++        artifact = json.loads(preflight_file.read_text(encoding="utf-8"))
++        recommended = min(256, int(artifact["recommended_train_device_batch_size"]))
++        attempts.append(
++            {
++                "candidate": candidate,
++                "phase": "generic",
++                "status": "confirmed",
++                "wall_seconds": wall,
++                "recommended_train_device_batch_size": recommended,
++            }
++        )
++        if not capacity_established and recommended > candidate:
++            _archive(preflight_file, f"capacity_B{candidate}")
++            _archive(launch_manifest, f"capacity_B{candidate}")
++            candidate = recommended
++            capacity_established = True
++            continue
++        capacity_established = True
++        try:
++            test_wall = _stream_command(
++                [
++                    sys.executable,
++                    "-m",
++                    "neural_j.evaluator.fixed_bank_preflight",
++                    "--config",
++                    str(config_file),
++                    "--run-spec",
++                    str(run_spec_file),
++                    "--path-bank",
++                    str(entry["test_path_bank"]["path"]),
++                    "--output",
++                    str(test_preflight),
++                    "--split",
++                    "test",
++                    "--expected-paths",
++                    str(TEST_PATHS),
++                    "--expected-seed",
++                    str(TEST_SEED),
++                ],
++                repo=repo,
++                log_path=directory / f"test_preflight_B{candidate}.log",
++            )
++        except RuntimeError:
++            test_log = directory / f"test_preflight_B{candidate}.log"
++            attempts.append(
++                {"candidate": candidate, "phase": "test", "status": "failed"}
++            )
++            if not _command_failed_for_capacity(test_log):
++                raise
++            _archive(preflight_file, f"test_failed_B{candidate}")
++            _archive(launch_manifest, f"test_failed_B{candidate}")
++            candidate //= 2
++            continue
++        successful_wall += test_wall
++        attempts.append(
++            {
++                "candidate": candidate,
++                "phase": "test",
++                "status": "confirmed",
++                "wall_seconds": test_wall,
++            }
++        )
++        return successful_wall, candidate, attempts
++    raise RuntimeError("no shared train/validation/test device batch passed preflight")
++
++
++def _archive_incomplete_workload(entry: dict[str, object]) -> None:
++    directory = Path(entry["directory"])
++    targets = [
++        directory / "run",
++        directory / "selection",
++        directory / "test",
++        directory / "preflight.json",
++        directory / "launch_manifest.json",
++        directory / "test_preflight.json",
++        directory / "timing.json",
++    ]
++    existing = [path for path in targets if path.exists()]
++    if not existing:
++        return
++    if (directory / "test" / "test_metrics.json").is_file() and (
++        directory / "timing.json"
++    ).is_file():
++        return
++    archive = directory / "failed_attempts" / datetime.now(timezone.utc).strftime(
++        "%Y%m%dT%H%M%SZ"
++    )
++    archive.mkdir(parents=True, exist_ok=False)
++    for path in existing:
++        shutil.move(str(path), archive / path.name)
++    _set_device_batch(Path(entry["config_file"]), 8)
++
++
++def run_suite(
++    suite_dir: Path,
++    *,
++    repo: Path,
++    workload_id: str | None = None,
++    group: str | None = None,
++) -> None:
++    suite = suite_dir.expanduser().resolve()
++    manifest = _load_manifest(suite)
++    selected_entries = [
++        entry
++        for entry in manifest["workloads"]
++        if (workload_id is None or entry["workload_id"] == workload_id)
++        and (group is None or entry["group"] == group)
++    ]
++    if not selected_entries:
++        raise ValueError(f"no workloads matched workload_id={workload_id!r}, group={group!r}")
++    for index, entry in enumerate(selected_entries, start=1):
++        directory = Path(entry["directory"])
++        if (directory / "test" / "test_metrics.json").is_file() and (
++            directory / "timing.json"
++        ).is_file():
++            if entry.get("status") != "complete":
++                timing = json.loads(
++                    (directory / "timing.json").read_text(encoding="utf-8")
++                )
++                entry["status"] = "complete"
++                entry["selected_device_batch_size"] = int(
++                    timing["device_batch_size"]
++                )
++                entry["config_sha256"] = sha256_file(entry["config_file"])
++                entry["timing"] = timing
++                _write_json(suite / "suite_manifest.json", manifest)
++            print(f"[{index}/{len(selected_entries)}] {entry['workload_id']} already complete")
++            continue
++        _archive_incomplete_workload(entry)
++        print(
++            f"[{index}/{len(selected_entries)}] starting {entry['workload_id']}",
++            flush=True,
++        )
++        preflight_wall, device_batch, attempts = _preflight_workload(
++            entry,
++            repo=repo,
++        )
++        current_config = yaml.safe_load(
++            Path(entry["config_file"]).read_text(encoding="utf-8")
++        )
++        current_run_spec = yaml.safe_load(
++            Path(entry["run_spec_file"]).read_text(encoding="utf-8")
++        )
++        checkpoint_steps = _expected_checkpoint_steps(
++            current_config,
++            current_run_spec,
++        )
++        training_wall = _stream_command(
++            [
++                sys.executable,
++                "-m",
++                "neural_j.trainer.run",
++                "execute",
++                "--config",
++                str(entry["config_file"]),
++                "--run-spec",
++                str(entry["run_spec_file"]),
++            ],
++            repo=repo,
++            log_path=directory / "training.log",
++        )
++        selection_wall = _stream_command(
++            [
++                sys.executable,
++                "-m",
++                "neural_j.evaluator.checkpoint_selection",
++                "--run-dir",
++                str(directory / "run"),
++                "--output-dir",
++                str(directory / "selection"),
++                "--checkpoint-frequency",
++                str(current_run_spec["checkpoint_frequency"]),
++                "--expected-candidate-count",
++                str(len(checkpoint_steps)),
++                "--expected-validation-paths",
++                str(VALIDATION_PATHS),
++                "--expected-validation-data-sha256",
++                str(entry["validation_path_bank"]["data_sha256"]),
++                "--validation-path-bank",
++                str(entry["validation_path_bank"]["path"]),
++            ],
++            repo=repo,
++            log_path=directory / "selection.log",
++        )
++        test_wall = _stream_command(
++            [
++                sys.executable,
++                "-m",
++                "neural_j.evaluator.held_out_test",
++                "--run-dir",
++                str(directory / "run"),
++                "--selection-file",
++                str(directory / "selection" / "selection.json"),
++                "--path-bank",
++                str(entry["test_path_bank"]["path"]),
++                "--output-dir",
++                str(directory / "test"),
++                "--expected-test-paths",
++                str(TEST_PATHS),
++                "--expected-test-seed",
++                str(TEST_SEED),
++            ],
++            repo=repo,
++            log_path=directory / "test.log",
++        )
++        timing = {
++            "schema_version": 1,
++            "workload_id": entry["workload_id"],
++            "device_batch_size": device_batch,
++            "preflight_wall_seconds": preflight_wall,
++            "training_wall_seconds": training_wall,
++            "selection_wall_seconds": selection_wall,
++            "test_wall_seconds": test_wall,
++            "total_wall_seconds": (
++                preflight_wall + training_wall + selection_wall + test_wall
++            ),
++            "preflight_attempts": attempts,
++        }
++        _write_json(directory / "timing.json", timing)
++        entry["status"] = "complete"
++        entry["selected_device_batch_size"] = device_batch
++        entry["config_sha256"] = sha256_file(entry["config_file"])
++        entry["timing"] = timing
++        _write_json(suite / "suite_manifest.json", manifest)
++        print(
++            f"completed {entry['workload_id']} in {timing['total_wall_seconds']:.1f}s",
++            flush=True,
++        )
++
++
++REGULAR_METRICS = (
++    "RMSE_u",
++    "RelRMSE_u",
++    "RMSE_grad",
++    "RelRMSE_grad",
++    "RMSE_hessian_diag",
++    "RelRMSE_hessian_diag",
++    "y0_error",
++    "z0_error",
++    "Gamma0_diag_error",
++    "process_loss",
++    "terminal_value_loss_unweighted",
++    "terminal_grad_loss_unweighted",
++    "terminal_loss_weighted",
++    "total_loss",
++)
++
++
++def _read_history(path: Path) -> list[dict[str, object]]:
++    return [
++        json.loads(line)
++        for line in path.read_text(encoding="utf-8").splitlines()
++        if line.strip()
++    ]
++
++
++def _finite(value: object, *, name: str) -> float:
++    result = float(value)
++    if not math.isfinite(result):
++        raise RuntimeError(f"non-finite {name}: {value!r}")
++    return result
++
++
++def _audit_and_collect(entry: dict[str, object]) -> tuple[dict[str, object], list[dict]]:
++    directory = Path(entry["directory"])
++    run = directory / "run"
++    required = (
++        run / "history.jsonl",
++        run / "final_checkpoint.pt",
++        directory / "preflight.json",
++        directory / "test_preflight.json",
++        directory / "selection" / "candidate_metrics.json",
++        directory / "selection" / "selection.json",
++        directory / "test" / "test_metrics.json",
++        directory / "timing.json",
++    )
++    missing = [str(path) for path in required if not path.is_file()]
++    if missing:
++        raise RuntimeError(f"{entry['workload_id']} is missing: {', '.join(missing)}")
++    history = _read_history(run / "history.jsonl")
++    current_config = yaml.safe_load(Path(entry["config_file"]).read_text(encoding="utf-8"))
++    current_run_spec = yaml.safe_load(
++        Path(entry["run_spec_file"]).read_text(encoding="utf-8")
++    )
++    checkpoint_steps = _expected_checkpoint_steps(current_config, current_run_spec)
++    train_steps = int(current_config["train"]["steps"])
++    run_config = json.loads((run / "config.json").read_text(encoding="utf-8"))
++    run_spec = json.loads((run / "run_spec.json").read_text(encoding="utf-8"))
++    if run_config != current_config or run_spec != current_run_spec:
++        raise RuntimeError(f"{entry['workload_id']} execution snapshots changed")
++    preflight = json.loads((directory / "preflight.json").read_text(encoding="utf-8"))
++    launch = json.loads(
++        (directory / "launch_manifest.json").read_text(encoding="utf-8")
++    )
++    if preflight.get("config") != run_config or preflight.get("run_spec") != run_spec:
++        raise RuntimeError(f"{entry['workload_id']} preflight snapshots changed")
++    if launch.get("preflight_sha256") != sha256_file(directory / "preflight.json"):
++        raise RuntimeError(f"{entry['workload_id']} launch/preflight hash mismatch")
++    test_preflight = json.loads(
++        (directory / "test_preflight.json").read_text(encoding="utf-8")
++    )
++    if test_preflight.get("config") != run_config or test_preflight.get(
++        "run_spec"
++    ) != run_spec:
++        raise RuntimeError(f"{entry['workload_id']} test-preflight snapshots changed")
++    if sha256_file(run / "case.json") != entry["case"]["sha256"]:
++        raise RuntimeError(f"{entry['workload_id']} frozen case changed")
++    train = [record for record in history if record.get("event") == "train"]
++    if [record.get("step") for record in train] != list(range(1, train_steps + 1)):
++        raise RuntimeError(f"{entry['workload_id']} has a non-contiguous train history")
++    if any(record.get("event") in {"resume", "fork"} for record in history):
++        raise RuntimeError(f"{entry['workload_id']} is not a fresh-only history")
++    for record in train:
++        step = int(record["step"])
++        expected_lr = _expected_lr(current_config["train"], step)
++        if float(record["train/lr"]) != expected_lr:
++            raise RuntimeError(
++                f"{entry['workload_id']} has the wrong LR at step {step}"
++            )
++    checkpoint_records = [
++        record
++        for record in history
++        if record.get("event") == "checkpoint"
++        and "periodic" in record.get("runtime/checkpoint_reasons", [])
++    ]
++    if [int(record["step"]) for record in checkpoint_records] != checkpoint_steps:
++        raise RuntimeError(f"{entry['workload_id']} checkpoint schedule is incomplete")
++
++    candidates_artifact = json.loads(
++        (directory / "selection" / "candidate_metrics.json").read_text(
++            encoding="utf-8"
++        )
++    )
++    candidates = candidates_artifact["candidates"]
++    if [int(candidate["step"]) for candidate in candidates] != checkpoint_steps:
++        raise RuntimeError(f"{entry['workload_id']} selection candidates are incomplete")
++    validation_hashes = {
++        candidate["validation_data_sha256"] for candidate in candidates
++    }
++    expected_validation_hash = entry["validation_path_bank"]["data_sha256"]
++    if validation_hashes != {expected_validation_hash}:
++        raise RuntimeError(f"{entry['workload_id']} validation bank identity changed")
++    for candidate in candidates:
++        for field in (
++            "runtime/validation_seconds",
++            "runtime/validation_paths_per_sec",
++            "memory/cuda_peak_allocated_bytes",
++        ):
++            if _finite(candidate["metrics"].get(field), name=field) <= 0.0:
++                raise RuntimeError(
++                    f"{entry['workload_id']} candidate {candidate['step']} lacks {field}"
++                )
++    selection = json.loads(
++        (directory / "selection" / "selection.json").read_text(encoding="utf-8")
++    )
++    best = min(
++        candidates,
++        key=lambda candidate: (
++            float(candidate["metrics"]["val/total_loss"]),
++            int(candidate["step"]),
++        ),
++    )
++    if int(selection["selected_checkpoint"]["step"]) != int(best["step"]):
++        raise RuntimeError(f"{entry['workload_id']} selected checkpoint is not optimal")
++    test = json.loads(
++        (directory / "test" / "test_metrics.json").read_text(encoding="utf-8")
++    )
++    if test.get("evaluation_count") != 1:
++        raise RuntimeError(f"{entry['workload_id']} test was not evaluated exactly once")
++    if int(test["selection"]["selected_step"]) != int(best["step"]):
++        raise RuntimeError(f"{entry['workload_id']} test checkpoint differs from selection")
++    if test["test_data"]["data_sha256"] != entry["test_path_bank"]["data_sha256"]:
++        raise RuntimeError(f"{entry['workload_id']} test bank identity changed")
++    timing = json.loads((directory / "timing.json").read_text(encoding="utf-8"))
++    device_batch = int(timing["device_batch_size"])
++    if not (
++        int(run_config["sampler"]["device_batch_size"])
++        == int(run_config["sampler"]["val_device_batch_size"])
++        == int(test_preflight["selected_device_batch_size"])
++        == device_batch
++    ):
++        raise RuntimeError(f"{entry['workload_id']} device batches are inconsistent")
++    if any(
++        int(candidate["metrics"]["runtime/validation_device_batch_size_effective"])
++        != device_batch
++        for candidate in candidates
++    ):
++        raise RuntimeError(f"{entry['workload_id']} selector used the wrong device batch")
++    if int(test["metrics"]["runtime/test_device_batch_size_effective"]) != device_batch:
++        raise RuntimeError(f"{entry['workload_id']} test used the wrong device batch")
++    for name in (
++        "preflight_wall_seconds",
++        "training_wall_seconds",
++        "selection_wall_seconds",
++        "test_wall_seconds",
++        "total_wall_seconds",
++    ):
++        if _finite(timing[name], name=name) <= 0.0:
++            raise RuntimeError(f"{entry['workload_id']} has invalid {name}")
++    expected_total = sum(
++        float(timing[name])
++        for name in (
++            "preflight_wall_seconds",
++            "training_wall_seconds",
++            "selection_wall_seconds",
++            "test_wall_seconds",
++        )
++    )
++    if not math.isclose(float(timing["total_wall_seconds"]), expected_total):
++        raise RuntimeError(f"{entry['workload_id']} total timing is inconsistent")
++    test_metrics = test["metrics"]
++    for field in REGULAR_METRICS:
++        _finite(best["metrics"][f"val/{field}"], name=f"val/{field}")
++        _finite(test_metrics[f"test/{field}"], name=f"test/{field}")
++    train_peak_memory = max(
++        int(record["memory/cuda_peak_allocated_bytes"])
++        for record in train
++    )
++    validation_peak_memory = max(
++        int(candidate["metrics"]["memory/cuda_peak_allocated_bytes"])
++        for candidate in candidates
++    )
++    test_peak_memory = int(test_metrics["memory/cuda_peak_allocated_bytes"])
++    peak_memory = max(train_peak_memory, validation_peak_memory, test_peak_memory)
++    train_paths_per_sec = [
++        float(record["runtime/train_paths_per_sec"]) for record in train
++    ]
++    row: dict[str, object] = {
++        "group": entry["group"],
++        "workload_id": entry["workload_id"],
++        "replicate": entry["replicate"],
++        "pde_solution_seed": int(
++            entry.get(
++                "pde_solution_seed",
++                PDE_SOLUTION_SEEDS[str(entry["replicate"])],
++            )
++        ),
++        "case_fingerprint": entry["case"]["fingerprint"],
++        "mode": entry["model_mode"],
++        "space_time_ansatz": entry["space_time_ansatz"],
++        "terminal_mode": entry["terminal_mode"],
++        "N": entry["N"],
++        "alpha": entry["alpha"],
++        "best_step": int(best["step"]),
++        "best_val_total_loss": float(best["metrics"]["val/total_loss"]),
++        "best_val_rel_rmse_u": float(best["metrics"]["val/RelRMSE_u"]),
++        "test_rel_rmse_u": float(test_metrics["test/RelRMSE_u"]),
++        "parameter_count": int(entry["parameter_count"]),
++        "device_batch_size": device_batch,
++        "peak_memory_allocated_bytes": peak_memory,
++        "train_peak_memory_allocated_bytes": train_peak_memory,
++        "validation_peak_memory_allocated_bytes": validation_peak_memory,
++        "test_peak_memory_allocated_bytes": test_peak_memory,
++        "train_paths_per_sec_mean": statistics.fmean(train_paths_per_sec),
++        "train_paths_per_sec_median": statistics.median(train_paths_per_sec),
++        "config_sha256": sha256_file(entry["config_file"]),
++        "case_sha256": entry["case"]["sha256"],
++        "selected_checkpoint_sha256": best["checkpoint_sha256"],
++        **{
++            name: float(timing[name])
++            for name in (
++                "preflight_wall_seconds",
++                "training_wall_seconds",
++                "selection_wall_seconds",
++                "test_wall_seconds",
++                "total_wall_seconds",
++            )
++        },
++    }
++    row.update(
++        {
++            f"best_val_{field}": float(best["metrics"][f"val/{field}"])
++            for field in REGULAR_METRICS
++        }
++    )
++    row.update(
++        {
++            f"test_{field}": float(test_metrics[f"test/{field}"])
++            for field in REGULAR_METRICS
++        }
++    )
++    curve_rows = [
++        {
++            "group": entry["group"],
++            "workload_id": entry["workload_id"],
++            "replicate": entry["replicate"],
++            "pde_solution_seed": int(
++                entry.get(
++                    "pde_solution_seed",
++                    PDE_SOLUTION_SEEDS[str(entry["replicate"])],
++                )
++            ),
++            "case_fingerprint": entry["case"]["fingerprint"],
++            "N": entry["N"],
++            "alpha": entry["alpha"],
++            "step": int(candidate["step"]),
++            **candidate["metrics"],
++        }
++        for candidate in candidates
++    ]
++    return row, curve_rows
++
++
++def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:
++    fields = list(dict.fromkeys(key for row in rows for key in row))
++    with path.open("w", encoding="utf-8", newline="") as stream:
++        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
++        writer.writeheader()
++        writer.writerows(rows)
++
++
++def _group2_aggregate(rows: list[dict[str, object]]) -> list[dict[str, object]]:
++    group2_rows = [row for row in rows if row["group"] == "group2_n"]
++    fingerprints: dict[str, str] = {}
++    for replicate, expected_seed in PDE_SOLUTION_SEEDS.items():
++        selected = [row for row in group2_rows if row["replicate"] == replicate]
++        if len(selected) != len(TARGET_N):
++            raise RuntimeError(
++                f"group 2 {replicate} does not contain all five N workloads"
++            )
++        if {int(row["pde_solution_seed"]) for row in selected} != {expected_seed}:
++            raise RuntimeError(f"group 2 {replicate} uses the wrong PDE solution seed")
++        case_fingerprints = {str(row["case_fingerprint"]) for row in selected}
++        if len(case_fingerprints) != 1:
++            raise RuntimeError(
++                f"group 2 {replicate} does not reuse one frozen case across N"
++            )
++        fingerprints[replicate] = next(iter(case_fingerprints))
++    if len(set(fingerprints.values())) != len(REPLICATES):
++        raise RuntimeError("group 2 replicates do not use distinct PDE solutions")
++
++    result = []
++    for N in TARGET_N:
++        selected = [
++            row for row in rows if row["group"] == "group2_n" and row["N"] == N
++        ]
++        if len(selected) != 3:
++            raise RuntimeError(f"group 2 N={N} does not have exactly three replicates")
++        if {str(row["replicate"]) for row in selected} != set(REPLICATES):
++            raise RuntimeError(f"group 2 N={N} replicate identities are incomplete")
++        aggregate: dict[str, object] = {
++            "N": N,
++            "h": 1.0 / N,
++            "replicate_count": 3,
++            "pde_solution_seed_count": 3,
++        }
++        for field in ("test_rel_rmse_u", "best_step", "best_val_total_loss"):
++            values = [float(row[field]) for row in selected]
++            aggregate[f"{field}_mean"] = statistics.fmean(values)
++            aggregate[f"{field}_sample_std"] = statistics.stdev(values)
++        result.append(aggregate)
++    x = [math.log(float(row["h"])) for row in result]
++    y = [math.log(float(row["test_rel_rmse_u_mean"])) for row in result]
++    x_mean = statistics.fmean(x)
++    y_mean = statistics.fmean(y)
++    slope = sum((a - x_mean) * (b - y_mean) for a, b in zip(x, y)) / sum(
++        (a - x_mean) ** 2 for a in x
++    )
++    for row in result:
++        row["empirical_loglog_slope"] = slope
++    return result
++
++
++def _make_plots(
++    summary_dir: Path,
++    rows: list[dict[str, object]],
++    curves: list[dict[str, object]],
++    group2: list[dict[str, object]],
++) -> None:
++    import matplotlib
++
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++
++    groups = (
++        ("group1_modes", "Group 1 mode comparison", "group1_validation_curves.png"),
++        ("group3_alpha", "Group 3 alpha comparison", "group3_validation_curves.png"),
++    )
++    for group, title, filename in groups:
++        ids = [row["workload_id"] for row in rows if row["group"] == group]
++        if not ids:
++            continue
++        fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), constrained_layout=True)
++        for workload_id in ids:
++            selected = [row for row in curves if row["workload_id"] == workload_id]
++            axes[0].plot(
++                [row["step"] for row in selected],
++                [row["val/total_loss"] for row in selected],
++                label=workload_id,
++            )
++            axes[1].plot(
++                [row["step"] for row in selected],
++                [row["val/RelRMSE_u"] for row in selected],
++                label=workload_id,
++            )
++        axes[0].set_ylabel("val/total_loss")
++        axes[1].set_ylabel("val/RelRMSE_u")
++        for axis in axes:
++            axis.set_xlabel("checkpoint step")
++            axis.set_yscale("log")
++            axis.grid(True, which="both", alpha=0.25)
++        axes[1].legend(fontsize=7)
++        fig.suptitle(title)
++        fig.savefig(summary_dir / filename, dpi=180)
++        plt.close(fig)
++
++    fig, axes = plt.subplots(2, 3, figsize=(15, 8), constrained_layout=True)
++    for column, replicate in enumerate(REPLICATES):
++        for N in TARGET_N:
++            workload_id = f"g2_n{N}_{replicate}"
++            selected = [row for row in curves if row["workload_id"] == workload_id]
++            axes[0, column].plot(
++                [row["step"] for row in selected],
++                [row["val/total_loss"] for row in selected],
++                label=f"N={N}",
++            )
++            axes[1, column].plot(
++                [row["step"] for row in selected],
++                [row["val/RelRMSE_u"] for row in selected],
++                label=f"N={N}",
++            )
++        axes[0, column].set_title(replicate)
++        axes[0, column].set_ylabel("val/total_loss")
++        axes[1, column].set_ylabel("val/RelRMSE_u")
++        for axis in axes[:, column]:
++            axis.set_xlabel("checkpoint step")
++            axis.set_yscale("log")
++            axis.grid(True, which="both", alpha=0.25)
++    axes[0, -1].legend(fontsize=7)
++    fig.suptitle("Group 2 validation curves by replicate")
++    fig.savefig(summary_dir / "group2_validation_curves.png", dpi=180)
++    plt.close(fig)
++
++    fig, axis = plt.subplots(figsize=(6.5, 4.5), constrained_layout=True)
++    axis.errorbar(
++        [row["h"] for row in group2],
++        [row["test_rel_rmse_u_mean"] for row in group2],
++        yerr=[row["test_rel_rmse_u_sample_std"] for row in group2],
++        marker="o",
++        capsize=4,
++    )
++    axis.set_xscale("log")
++    axis.set_yscale("log")
++    axis.set_xlabel("h = 1/N")
++    axis.set_ylabel("test RelRMSE_u (mean +/- sample std)")
++    axis.grid(True, which="both", alpha=0.25)
++    axis.set_title(
++        f"Group 2 grid comparison (empirical slope={group2[0]['empirical_loglog_slope']:.3f})"
++    )
++    fig.savefig(summary_dir / "group2_test_error_loglog.png", dpi=180)
++    plt.close(fig)
++
++    group3 = sorted(
++        (row for row in rows if row["group"] == "group3_alpha"),
++        key=lambda row: float(row["alpha"]),
++    )
++    if group3:
++        fig, axis = plt.subplots(figsize=(6.5, 4.5), constrained_layout=True)
++        axis.plot(
++            [row["alpha"] for row in group3],
++            [row["test_rel_rmse_u"] for row in group3],
++            marker="o",
++        )
++        axis.set_xlabel("alpha")
++        axis.set_ylabel("test/RelRMSE_u")
++        axis.set_yscale("log")
++        axis.grid(True, which="both", alpha=0.25)
++        axis.set_title("Group 3 alpha comparison")
++        fig.savefig(summary_dir / "group3_test_error_vs_alpha.png", dpi=180)
++        plt.close(fig)
++
++
++def summarize_suite(suite_dir: Path) -> Path:
++    suite = suite_dir.expanduser().resolve()
++    manifest = _load_manifest(suite)
++    completed_entries = [
++        entry for entry in manifest["workloads"] if entry.get("status") == "complete"
++    ]
++    deferred_entries = [
++        entry for entry in manifest["workloads"] if entry.get("status") != "complete"
++    ]
++    if not completed_entries:
++        raise RuntimeError("suite has no completed workloads to summarize")
++    rows: list[dict[str, object]] = []
++    curves: list[dict[str, object]] = []
++    for entry in completed_entries:
++        row, candidate_rows = _audit_and_collect(entry)
++        rows.append(row)
++        curves.extend(candidate_rows)
++    group2 = _group2_aggregate(rows)
++    summary_dir = suite / "summary"
++    summary_dir.mkdir(parents=True, exist_ok=True)
++    _write_csv(summary_dir / "raw_results.csv", rows)
++    _write_csv(summary_dir / "validation_curves.csv", curves)
++    _write_csv(summary_dir / "group2_aggregate.csv", group2)
++    _write_json(
++        summary_dir / "summary.json",
++        {
++            "schema_version": 1,
++            "suite_id": manifest["suite_id"],
++            "workload_count": len(rows),
++            "planned_workload_count": len(manifest["workloads"]),
++            "deferred_workloads": [
++                entry["workload_id"] for entry in deferred_entries
++            ],
++            "raw_results": rows,
++            "group2_aggregate": group2,
++        },
++    )
++    _write_json(
++        summary_dir / "artifact_consistency.json",
++        {
++            "schema_version": 1,
++            "suite_id": manifest["suite_id"],
++            "checked_workloads": [row["workload_id"] for row in rows],
++            "deferred_workloads": [
++                entry["workload_id"] for entry in deferred_entries
++            ],
++            "all_checks_passed": True,
++        },
++    )
++    _make_plots(summary_dir, rows, curves, group2)
++    report = [
++        "# d=100 experiment results",
++        "",
++        f"Completed and audited {len(rows)} fresh runs out of "
++        f"{len(manifest['workloads'])} planned workloads.",
++        "",
++        "## Group 1",
++        "",
++        "| workload | best step | best val loss | best val RelRMSE u | test RelRMSE u |",
++        "| --- | ---: | ---: | ---: | ---: |",
++    ]
++    for row in rows:
++        if row["group"] == "group1_modes":
++            report.append(
++                f"| {row['workload_id']} | {row['best_step']} | "
++                f"{row['best_val_total_loss']:.6g} | {row['best_val_rel_rmse_u']:.6g} | "
++                f"{row['test_rel_rmse_u']:.6g} |"
++            )
++    report.extend(
++        [
++            "",
++            "## Group 2",
++            "",
++            (
++                "Replicates r1/r2/r3 use PDE solution seeds "
++                "20260709/20260710/20260711, respectively; each replicate reuses "
++                "one frozen case across all five N values."
++            ),
++            "",
++            "| N | test RelRMSE u mean | sample std | best step mean | best val loss mean |",
++            "| ---: | ---: | ---: | ---: | ---: |",
++        ]
++    )
++    for row in group2:
++        report.append(
++            f"| {row['N']} | {row['test_rel_rmse_u_mean']:.6g} | "
++            f"{row['test_rel_rmse_u_sample_std']:.6g} | {row['best_step_mean']:.3f} | "
++            f"{row['best_val_total_loss_mean']:.6g} |"
++        )
++    report.extend(
++        [
++            "",
++            f"Empirical log-log slope: {group2[0]['empirical_loglog_slope']:.6g}. "
++            "This mixes PDE-solution variation, sampling, discretization, optimization, "
++            "and fixed-network approximation errors; "
++            "it is not a theoretical convergence-order estimate.",
++            "",
++            "## Group 3",
++            "",
++        ]
++    )
++    group3 = [row for row in rows if row["group"] == "group3_alpha"]
++    if group3:
++        report.extend(
++            [
++                "| alpha | best step | best val loss | test RelRMSE u |",
++                "| ---: | ---: | ---: | ---: |",
++            ]
++        )
++        for row in group3:
++            report.append(
++                f"| {row['alpha']:.10g} | {row['best_step']} | "
++                f"{row['best_val_total_loss']:.6g} | {row['test_rel_rmse_u']:.6g} |"
++            )
++    else:
++        report.append("Deferred; no Group 3 workload was run.")
++    (summary_dir / "report.md").write_text("\n".join(report) + "\n", encoding="utf-8")
++    return summary_dir
++
++
++def suite_status(suite_dir: Path) -> dict[str, object]:
++    suite = suite_dir.expanduser().resolve()
++    manifest = _load_manifest(suite)
++    groups: dict[str, object] = {}
++    for group in ("group1_modes", "group2_n", "group3_alpha"):
++        entries = [entry for entry in manifest["workloads"] if entry["group"] == group]
++        status_counts: dict[str, int] = {}
++        artifact_complete = 0
++        for entry in entries:
++            status = str(entry.get("status", "unknown"))
++            status_counts[status] = status_counts.get(status, 0) + 1
++            directory = Path(str(entry["directory"]))
++            if (directory / "test" / "test_metrics.json").is_file() and (
++                directory / "timing.json"
++            ).is_file():
++                artifact_complete += 1
++        groups[group] = {
++            "planned": len(entries),
++            "manifest_status_counts": status_counts,
++            "complete_artifact_count": artifact_complete,
++        }
++
++    group2_entries = [
++        entry for entry in manifest["workloads"] if entry["group"] == "group2_n"
++    ]
++    group2_contracts = []
++    for entry in group2_entries:
++        config = yaml.safe_load(Path(str(entry["config_file"])).read_text(encoding="utf-8"))
++        group2_contracts.append(
++            {
++                "workload_id": entry["workload_id"],
++                "replicate": entry["replicate"],
++                "pde_solution_seed": entry.get("pde_solution_seed"),
++                "case_fingerprint": entry["case"]["fingerprint"],
++                "steps": config["train"]["steps"],
++                "lr": config["train"]["lr"],
++                "lr_schedule": config["train"]["lr_schedule"],
++            }
++        )
++    steps = sorted({int(contract["steps"]) for contract in group2_contracts})
++    base_lrs = sorted({float(contract["lr"]) for contract in group2_contracts})
++    serialized_schedules = sorted(
++        {
++            json.dumps(contract["lr_schedule"], sort_keys=True)
++            for contract in group2_contracts
++        }
++    )
++    schedules = [json.loads(value) for value in serialized_schedules]
++    case_design = {
++        replicate: {
++            "pde_solution_seeds": sorted(
++                {
++                    int(contract["pde_solution_seed"])
++                    for contract in group2_contracts
++                    if contract["replicate"] == replicate
++                    and contract["pde_solution_seed"] is not None
++                }
++            ),
++            "case_fingerprints": sorted(
++                {
++                    str(contract["case_fingerprint"])
++                    for contract in group2_contracts
++                    if contract["replicate"] == replicate
++                }
++            ),
++        }
++        for replicate in REPLICATES
++    }
++    expected_schedule = [
++        {"start_step": 2001, "lr": 0.0003},
++        {"start_step": 3501, "lr": 0.0001},
++    ]
++    case_seeds_match = all(
++        case_design[replicate]["pde_solution_seeds"]
++        == [PDE_SOLUTION_SEEDS[replicate]]
++        for replicate in REPLICATES
++    )
++    fingerprints = [
++        case_design[replicate]["case_fingerprints"] for replicate in REPLICATES
++    ]
++    case_fingerprints_match = all(len(values) == 1 for values in fingerprints) and (
++        len({values[0] for values in fingerprints}) == len(REPLICATES)
++    )
++    return {
++        "schema_version": 1,
++        "suite_id": manifest["suite_id"],
++        "groups": groups,
++        "group2_contract": {
++            "steps": steps,
++            "base_lrs": base_lrs,
++            "lr_schedules": schedules,
++            "case_design": case_design,
++            "matches_revised_plan": (
++                steps == [GROUP_2_STEPS]
++                and base_lrs == [0.001]
++                and schedules == [expected_schedule]
++                and case_seeds_match
++                and case_fingerprints_match
++            ),
++        },
++        "summary_present": (suite / "summary" / "summary.json").is_file(),
++        "group2_reset_receipt_present": (suite / "group2_rerun_reset.json").is_file(),
++    }
++
++
++def _parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        description="Prepare, run, and summarize the d=100 three-group experiment suite."
++    )
++    subparsers = parser.add_subparsers(dest="command", required=True)
++    prepare = subparsers.add_parser("prepare")
++    prepare.add_argument("--suite-dir", required=True, type=Path)
++    reset_group2 = subparsers.add_parser("reset-group2")
++    reset_group2.add_argument("--suite-dir", required=True, type=Path)
++    reset_group2.add_argument(
++        "--confirm-delete-old-group2",
++        action="store_true",
++        help="delete stale Group 2 artifacts and rewrite its manifest entries",
++    )
++    run = subparsers.add_parser("run")
++    run.add_argument("--suite-dir", required=True, type=Path)
++    run_filter = run.add_mutually_exclusive_group()
++    run_filter.add_argument("--workload-id")
++    run_filter.add_argument(
++        "--group",
++        choices=("group1_modes", "group2_n", "group3_alpha"),
++    )
++    summarize = subparsers.add_parser("summarize")
++    summarize.add_argument("--suite-dir", required=True, type=Path)
++    status = subparsers.add_parser("status")
++    status.add_argument("--suite-dir", required=True, type=Path)
++    return parser
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    args = _parser().parse_args(argv)
++    repo = Path(__file__).resolve().parents[1]
++    if args.command == "prepare":
++        print(prepare_suite(args.suite_dir, repo=repo))
++        return 0
++    if args.command == "reset-group2":
++        print(
++            reset_group2_for_rerun(
++                args.suite_dir,
++                repo=repo,
++                confirm_delete_old_group2=args.confirm_delete_old_group2,
++            )
++        )
++        return 0
++    if args.command == "run":
++        run_suite(
++            args.suite_dir,
++            repo=repo,
++            workload_id=args.workload_id,
++            group=args.group,
++        )
++        return 0
++    if args.command == "summarize":
++        print(summarize_suite(args.suite_dir))
++        return 0
++    if args.command == "status":
++        print(json.dumps(suite_status(args.suite_dir), indent=2, ensure_ascii=False))
++        return 0
++    raise AssertionError(f"unhandled command: {args.command}")
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())

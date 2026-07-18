@@ -37,13 +37,18 @@ def train_step(
     *,
     cfg: ExperimentConfig,
     model,
-    benchmark,
+    pde=None,
+    benchmark=None,
     sampler,
     backend,
-    driver,
+    driver=None,
     optimizer,
     batch: BrownianBatch | None = None,
 ) -> dict[str, float | int | str]:
+    if pde is None:
+        pde = benchmark
+    if pde is None:
+        raise TypeError("train_step requires a ParabolicPDE")
     train_global, train_device = effective_train_batch_sizes(cfg)
     fixed_microbatches = (
         _fixed_batch_microbatches(
@@ -86,7 +91,7 @@ def train_step(
                         i_end=i_end,
                         batch=sub,
                         model=model,
-                        benchmark=benchmark,
+                        pde=pde,
                         backend=backend,
                         driver=driver,
                         terminal_mode=cfg.loss.terminal_mode,
@@ -103,7 +108,7 @@ def train_step(
             with profiler.region("terminal"):
                 term = terminal_loss(
                     model=model,
-                    benchmark=benchmark,
+                    benchmark=pde,
                     batch=sub,
                     terminal_mode=cfg.loss.terminal_mode,
                     lambda_E=cfg.loss.lambda_E,

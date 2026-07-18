@@ -37,6 +37,27 @@ The CUDA driver and other system libraries remain platform-specific. The
 reported runs used one NVIDIA GeForce RTX 4070 SUPER. Training configs use CUDA,
 float32, and no AMP; the code does not silently fall back to CPU.
 
+## Solve Another PDE
+
+The solver accepts user-defined `ParabolicPDE` objects for the equation class
+treated in the paper,
+
+$$
+\partial_t u + \frac12\Delta u
++ f(t,x,u,\nabla u,D_x^2u)=0,
+\qquad u(T,x)=g(x).
+$$
+
+`BrownianSampler` remains fixed by design. A PDE declares whether its
+nonlinearity needs only the Hessian trace, its diagonal, or the full Hessian;
+the backend preserves the efficient trace and diagonal paths and materializes
+the exact full Hessian only when requested. Exact solutions are optional and
+are supplied separately through `SolutionOracle`.
+
+See [PDE_INTERFACE.md](PDE_INTERFACE.md) for the interface, tensor contracts,
+complete dense-Hessian example, checkpoint identity rules, and the boundary
+between general PDE runs and the frozen paper experiment suite.
+
 ## Rebuild The Paper Figures
 
 The committed result files are sufficient to reproduce all five numerical

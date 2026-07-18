@@ -27,6 +27,12 @@ $$
 gradient, Hessian, terminal data, and manufactured source. The six JSON files
 in `configs/cases/` are the exact cases used for the paper results.
 
+`neural_j/problem/` defines the solver-facing `ParabolicPDE` contract and the
+optional `SolutionOracle` diagnostic contract. The G-Brownian problem
+implements `ParabolicPDE` and its exact manufactured solution is exposed
+separately through `GBrownianSolutionOracle`. The independent dense-Hessian
+example validates extension behavior but is not part of the paper suite.
+
 ## Models
 
 `neural_j/model/` contains the two production parameterizations.
@@ -54,8 +60,14 @@ All hidden layers use centered Softplus in the paper configurations.
 backend. It uses `torch.func` transforms. For every path-time point it computes
 the directional gradient and Hessian contractions in the sampled Brownian
 direction. It also evaluates every coordinate Hessian diagonal exactly. There
-is no coordinate subsampling, Hutchinson trace estimate, or dense Hessian in
-the training loop.
+is no coordinate subsampling or Hutchinson estimate. This diagonal path is the
+one used by every paper workload.
+
+For injected PDEs, the backend derives additional materialized channels from
+`DerivativeRequirements`: trace-only, exact diagonal, or exact full Hessian.
+The full path builds coordinate rows in chunks and then materializes
+`[L,B,d,d]`; chunking reduces transform workspace, not the quadratic output
+storage.
 
 `neural_j/residual/time_block.py` assembles
 
@@ -91,9 +103,10 @@ suite YAML
   -> row-streaming full-Hessian diagnostic on the same test bank
 ```
 
-The dense full Hessian is never formed during training or checkpoint
-selection. `neural_j/evaluator/full_hessian.py` streams Hessian rows only for
-the final diagnostic and accumulates the Frobenius error.
+The dense full Hessian is never formed during training or checkpoint selection
+for the paper G-Brownian workloads. Their final diagnostic uses
+`neural_j/evaluator/full_hessian.py` to stream Hessian rows and accumulate the
+Frobenius error.
 
 ## Repository Map
 
@@ -103,6 +116,7 @@ configs/
   paper/                 exact 4 + 4 + 15 workload specifications
   smoke/                 small end-to-end configurations
 neural_j/
+  problem/               public PDE/oracle contracts and extension example
   benchmark/             manufactured PDE and exact reference
   model/                 time-layer and space-time networks
   derivative_backend/    vectorized spatial derivatives

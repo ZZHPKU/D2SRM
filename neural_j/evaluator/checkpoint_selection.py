@@ -14,7 +14,7 @@ from pathlib import Path
 
 import torch
 
-from neural_j.benchmark.g_brownian import x0_tensor
+from neural_j.problem.base import initial_state_tensor, problem_fingerprint
 from neural_j.config.load import experiment_config_from_mapping
 from neural_j.config.schema import ExperimentConfig
 from neural_j.config.validate import resolve_dtype
@@ -162,23 +162,31 @@ def _config_for_run(
     run_dir: Path,
     *,
     expected_validation_paths: int,
+    pde=None,
 ) -> tuple[dict[str, object], ExperimentConfig, Path, Path]:
     config_path = run_dir / "config.json"
     raw_config = _load_json_mapping(config_path, label="run config.json")
-    case_path = run_dir / "case.json"
-    if not case_path.is_file():
-        raise FileNotFoundError(f"missing frozen run case: {case_path}")
-
     evaluation_mapping = copy.deepcopy(raw_config)
-    pde = evaluation_mapping.get("pde")
-    if not isinstance(pde, Mapping):
-        raise TypeError("run config pde must be a mapping")
-    pde = dict(pde)
-    pde["case_file"] = str(case_path)
-    pde["case_seed"] = None
-    pde["num_modes"] = None
-    pde["phase_min_abs_sin"] = None
-    evaluation_mapping["pde"] = pde
+    if pde is None:
+        identity_path = run_dir / "case.json"
+        if not identity_path.is_file():
+            raise FileNotFoundError(f"missing frozen run case: {identity_path}")
+        pde_mapping = evaluation_mapping.get("pde")
+        if not isinstance(pde_mapping, Mapping):
+            raise TypeError("run config pde must be a mapping")
+        pde_mapping = dict(pde_mapping)
+        pde_mapping["case_file"] = str(identity_path)
+        pde_mapping["case_seed"] = None
+        pde_mapping["num_modes"] = None
+        pde_mapping["phase_min_abs_sin"] = None
+        evaluation_mapping["pde"] = pde_mapping
+    else:
+        identity_path = run_dir / "problem.json"
+        identity = _load_json_mapping(identity_path, label="run problem.json")
+        if identity.get("problem_id") != pde.problem_id or identity.get(
+            "problem_fingerprint"
+        ) != problem_fingerprint(pde):
+            raise ValueError("injected PDE differs from run problem.json")
     cfg = experiment_config_from_mapping(evaluation_mapping)
 
     if cfg.sampler.val_global_batch_size != expected_validation_paths:
@@ -188,7 +196,7 @@ def _config_for_run(
         )
     if cfg.sampler.device_batch_size is None or cfg.sampler.val_device_batch_size is None:
         raise ValueError("selection requires explicit train and validation device batch sizes")
-    return raw_config, cfg, config_path, case_path
+    return raw_config, cfg, config_path, identity_path
 
 
 def _expected_candidate_steps(*, train_steps: int, frequency: int) -> list[int]:
@@ -347,10 +355,15 @@ def verify_selection_artifact(
     run_metadata = candidate_artifact.get("run")
     if not isinstance(run_metadata, Mapping):
         raise TypeError("candidate metrics are missing run metadata")
+    identity_field, identity_filename = (
+        ("case_sha256", "case.json")
+        if "case_sha256" in run_metadata
+        else ("problem_sha256", "problem.json")
+    )
     for field, filename in (
         ("config_sha256", "config.json"),
         ("run_spec_sha256", "run_spec.json"),
-        ("case_sha256", "case.json"),
+        (identity_field, identity_filename),
     ):
         if run_metadata.get(field) != _sha256_file(run / filename):
             raise RuntimeError(f"candidate run {field} differs from the current run")
@@ -439,13 +452,17 @@ def verify_selection_artifact(
     return selection, candidate_artifact, checkpoint
 
 
-def _fixed_validation_batch(cfg: ExperimentConfig) -> BrownianBatch:
+def _fixed_validation_batch(cfg: ExperimentConfig, *, pde=None) -> BrownianBatch:
     dtype = resolve_dtype(cfg.runtime)
     cpu = torch.device("cpu")
-    x0 = x0_tensor(cfg.pde.x0, cfg.pde.d, device=cpu, dtype=dtype)
+    x0 = (
+        initial_state_tensor(cfg.pde.x0, cfg.pde.d, device=cpu, dtype=dtype)
+        if pde is None
+        else pde.x0.detach().to(device=cpu, dtype=dtype)
+    )
     sampler = BrownianSampler(
         x0=x0,
-        T=cfg.pde.T,
+        T=cfg.pde.T if pde is None else pde.T,
         N=cfg.grid.N,
         train_device_batch_size=1,
         val_device_batch_size=cfg.sampler.val_global_batch_size,
@@ -466,6 +483,8 @@ def select_checkpoint_by_validation_loss(
     expected_validation_paths: int = 2048,
     expected_validation_data_sha256: str | None = None,
     validation_path_bank: str | Path | None = None,
+    pde=None,
+    oracle=None,
 ) -> dict[str, object]:
     run = Path(run_dir).expanduser().resolve()
     if not run.is_dir():
@@ -483,9 +502,10 @@ def select_checkpoint_by_validation_loss(
         name="expected_validation_paths",
     )
     output = _prepare_output_dir(output_dir, run_dir=run)
-    raw_config, cfg, config_path, case_path = _config_for_run(
+    raw_config, cfg, config_path, identity_path = _config_for_run(
         run,
         expected_validation_paths=validation_paths,
+        pde=pde,
     )
     run_spec_path = run / "run_spec.json"
     run_spec = run_spec_from_mapping(
@@ -508,24 +528,33 @@ def select_checkpoint_by_validation_loss(
 
     path_bank_metadata: dict[str, object] | None = None
     if validation_path_bank is None:
-        fixed_batch = _fixed_validation_batch(cfg)
+        fixed_batch = _fixed_validation_batch(cfg, pde=pde)
     else:
+        expected_d = cfg.pde.d if pde is None else pde.d
+        expected_T = cfg.pde.T if pde is None else pde.T
         fixed_batch, path_bank_metadata = load_path_bank(
             validation_path_bank,
             expected_split="validation",
             expected_paths=validation_paths,
             expected_N=cfg.grid.N,
-            expected_d=cfg.pde.d,
-            expected_T=cfg.pde.T,
+            expected_d=expected_d,
+            expected_T=expected_T,
             expected_dtype=cfg.runtime.dtype,
         )
         if path_bank_metadata["seed"] != cfg.sampler.val_seed:
             raise ValueError("validation path-bank seed differs from run val_seed")
-        expected_x0 = x0_tensor(
-            cfg.pde.x0,
-            cfg.pde.d,
-            device=torch.device("cpu"),
-            dtype=resolve_dtype(cfg.runtime),
+        expected_x0 = (
+            initial_state_tensor(
+                cfg.pde.x0,
+                cfg.pde.d,
+                device=torch.device("cpu"),
+                dtype=resolve_dtype(cfg.runtime),
+            )
+            if pde is None
+            else pde.x0.detach().to(
+                device=torch.device("cpu"),
+                dtype=resolve_dtype(cfg.runtime),
+            )
         )
         if not torch.equal(fixed_batch.X[:, 0, :], expected_x0.expand(validation_paths, -1)):
             raise ValueError("validation path-bank x0 differs from run config")
@@ -547,7 +576,7 @@ def select_checkpoint_by_validation_loss(
         "global_batch_size": cfg.sampler.val_global_batch_size,
         "device_batch_size": cfg.sampler.val_device_batch_size,
         "N": cfg.grid.N,
-        "d": cfg.pde.d,
+        "d": cfg.pde.d if pde is None else pde.d,
         "dtype": cfg.runtime.dtype,
         "generator_device": "cpu",
         "dW_sha256": dW_sha256,
@@ -559,7 +588,14 @@ def select_checkpoint_by_validation_loss(
     candidates: list[dict[str, object]] = []
     seen_steps: set[int] = set()
     with preserve_global_torch_rng():
-        components = build_training_components(cfg)
+        components = build_training_components(
+            cfg,
+            **(
+                {}
+                if pde is None
+                else {"pde": pde, "oracle": oracle}
+            ),
+        )
         for expected_step, checkpoint_path in zip(steps, paths):
             _validate_checkpoint_filename(
                 checkpoint_path,
@@ -571,6 +607,7 @@ def select_checkpoint_by_validation_loss(
                 model=components["model"],
                 cfg=cfg,
                 map_location="cpu",
+                pde=components["pde"],
             )
             _validate_checkpoint_payload(
                 payload,
@@ -582,10 +619,10 @@ def select_checkpoint_by_validation_loss(
             metrics = validate(
                 cfg=cfg,
                 model=components["model"],
-                benchmark=components["benchmark"],
+                pde=components["pde"],
+                oracle=components["oracle"],
                 sampler=components["sampler"],
                 backend=components["backend"],
-                driver=components["driver"],
                 kind="periodic",
                 batch=fixed_batch,
             )
@@ -615,7 +652,9 @@ def select_checkpoint_by_validation_loss(
             "directory": str(run),
             "config_sha256": _sha256_file(config_path),
             "run_spec_sha256": _sha256_file(run_spec_path),
-            "case_sha256": _sha256_file(case_path),
+            (
+                "case_sha256" if pde is None else "problem_sha256"
+            ): _sha256_file(identity_path),
         },
         "validation_data": validation_data,
         "candidates": candidates,

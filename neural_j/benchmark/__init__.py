@@ -1,6 +1,8 @@
 """Benchmark PDE definitions."""
 
 from neural_j.benchmark.g_brownian import (
+    GBrownianPDE,
+    GBrownianSolutionOracle,
     GBrownianTerminalCondition,
     G_BrownianBenchmark,
 )
@@ -13,6 +15,8 @@ from neural_j.benchmark.g_brownian_modes import (
 
 __all__ = [
     "GBrownianModeCoefficients",
+    "GBrownianPDE",
+    "GBrownianSolutionOracle",
     "GBrownianTerminalCondition",
     "G_BrownianBenchmark",
     "PreparedGBrownianExactDerivatives",

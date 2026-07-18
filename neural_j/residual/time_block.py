@@ -6,13 +6,17 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from neural_j.benchmark.base import PDEBenchmark
 from neural_j.derivative_backend.outputs import DerivativeBundle, TimeBlockDerivativeBundle
 from neural_j.driver.base import Driver
 from neural_j.model.batched_time_layers import BatchedTimeLayerModel
 from neural_j.model.space_time import SpaceTimeModel
 from neural_j.residual.terminal_mode import validate_terminal_model_contract
 from neural_j.sampler.batch import BrownianBatch
+from neural_j.problem.base import (
+    DerivativeRequirements,
+    HessianChannel,
+    ParabolicPDE,
+)
 
 
 @dataclass
@@ -36,13 +40,32 @@ def residual_time_ranges(N: int, time_block_size: int | None) -> list[tuple[int,
 
 def flatten_time_block_derivatives(bundle: TimeBlockDerivativeBundle) -> DerivativeBundle:
     L, B = bundle.y.shape
+
+    def flatten_optional(value: Tensor | None, *tail: int) -> Tensor | None:
+        if value is None:
+            return None
+        return value.reshape(L * B, *tail)
+
     return DerivativeBundle(
         y=bundle.y.reshape(L * B),
-        grad_x=bundle.grad_x.reshape(L * B, -1),
-        d1_delta=bundle.d1_delta.reshape(L * B),
-        d2_delta=bundle.d2_delta.reshape(L * B),
-        diag_hessian=bundle.diag_hessian.reshape(L * B, -1),
-        trace=bundle.trace.reshape(L * B),
+        grad_x=flatten_optional(bundle.grad_x, bundle.grad_x.shape[-1]),
+        d1_delta=flatten_optional(bundle.d1_delta),
+        d2_delta=flatten_optional(bundle.d2_delta),
+        diag_hessian=(
+            None
+            if bundle.diag_hessian is None
+            else flatten_optional(bundle.diag_hessian, bundle.diag_hessian.shape[-1])
+        ),
+        trace=flatten_optional(bundle.trace),
+        full_hessian=(
+            None
+            if bundle.full_hessian is None
+            else flatten_optional(
+                bundle.full_hessian,
+                bundle.full_hessian.shape[-2],
+                bundle.full_hessian.shape[-1],
+            )
+        ),
     )
 
 
@@ -52,19 +75,35 @@ def _validate_derivative_shapes(
     L: int,
     B: int,
     d: int,
+    requirements: DerivativeRequirements,
 ) -> None:
     expected = {
         "y": (L, B),
         "grad_x": (L, B, d),
         "d1_delta": (L, B),
         "d2_delta": (L, B),
-        "diag_hessian": (L, B, d),
         "trace": (L, B),
     }
     for name, shape in expected.items():
         actual = tuple(getattr(bundle, name).shape)
         if actual != shape:
             raise ValueError(f"derivative block {name} has shape {actual}, expected {shape}")
+    if requirements.hessian.includes(HessianChannel.DIAGONAL):
+        if bundle.diag_hessian is None or bundle.diag_hessian.shape != (L, B, d):
+            actual = None if bundle.diag_hessian is None else tuple(bundle.diag_hessian.shape)
+            raise ValueError(
+                f"derivative block diag_hessian has shape {actual}, expected {(L, B, d)}"
+            )
+    elif bundle.diag_hessian is not None:
+        raise ValueError("trace-only derivative plan must not materialize diag_hessian")
+    if requirements.hessian is HessianChannel.FULL:
+        if bundle.full_hessian is None or bundle.full_hessian.shape != (L, B, d, d):
+            actual = None if bundle.full_hessian is None else tuple(bundle.full_hessian.shape)
+            raise ValueError(
+                f"derivative block full_hessian has shape {actual}, expected {(L, B, d, d)}"
+            )
+    elif bundle.full_hessian is not None:
+        raise ValueError("non-full derivative plan must not materialize full_hessian")
 
 
 def _internal_next_values(
@@ -89,7 +128,7 @@ def _internal_next_values(
 def _terminal_next_values(
     *,
     model: SpaceTimeModel | BatchedTimeLayerModel,
-    benchmark: PDEBenchmark,
+    benchmark: ParabolicPDE,
     terminal_mode: str,
     x_terminal: Tensor,
     batch: BrownianBatch,
@@ -112,13 +151,18 @@ def residual_time_block(
     i_end: int,
     batch: BrownianBatch,
     model: SpaceTimeModel | BatchedTimeLayerModel,
-    benchmark: PDEBenchmark,
+    pde: ParabolicPDE | None = None,
+    benchmark: ParabolicPDE | None = None,
     backend,
-    driver: Driver,
+    driver: Driver | None = None,
     terminal_mode: str,
     training: bool,
     profiler=None,
 ) -> TimeBlockResidualResult:
+    if pde is None:
+        pde = benchmark
+    if pde is None:
+        raise TypeError("residual_time_block requires a ParabolicPDE")
     if not (0 <= i_start < i_end <= batch.N):
         raise ValueError(
             f"residual range must satisfy 0 <= i_start < i_end <= {batch.N}; "
@@ -128,7 +172,7 @@ def residual_time_block(
         raise TypeError(f"unsupported model type: {type(model)!r}")
     validate_terminal_model_contract(
         model=model,
-        benchmark=benchmark,
+        benchmark=pde,
         terminal_mode=terminal_mode,
     )
 
@@ -155,7 +199,22 @@ def residual_time_block(
             delta_block,
             **backend_kwargs,
         )
-    _validate_derivative_shapes(derivatives, L=L, B=B, d=batch.d)
+    requirements = getattr(backend, "requirements", None)
+    if not isinstance(requirements, DerivativeRequirements):
+        requirements = DerivativeRequirements(hessian=HessianChannel.DIAGONAL)
+    pde_requirements = getattr(pde, "derivative_requirements", None)
+    if (
+        isinstance(pde_requirements, DerivativeRequirements)
+        and pde_requirements != requirements
+    ):
+        raise ValueError("derivative backend requirements differ from the PDE")
+    _validate_derivative_shapes(
+        derivatives,
+        L=L,
+        B=B,
+        d=batch.d,
+        requirements=requirements,
+    )
 
     includes_terminal = i_end == batch.N
     next_parts: list[Tensor] = [derivatives.y[1:]] if L > 1 else []
@@ -163,7 +222,7 @@ def residual_time_block(
     if includes_terminal:
         boundary_values = _terminal_next_values(
             model=model,
-            benchmark=benchmark,
+            benchmark=pde,
             terminal_mode=terminal_mode,
             x_terminal=x_boundary,
             batch=batch,
@@ -181,13 +240,24 @@ def residual_time_block(
     t_flat = t_block.reshape(L, 1).expand(L, B).reshape(L * B)
     x_flat = x_block.reshape(L * B, batch.d)
     derivatives_flat = flatten_time_block_derivatives(derivatives)
-    f_hat_flat = driver(
-        t_flat,
-        x_flat,
-        derivatives_flat.y,
-        derivatives_flat,
-        benchmark,
-    )
+    nonlinearity = getattr(pde, "nonlinearity", None)
+    if callable(nonlinearity):
+        f_hat_flat = nonlinearity(
+            t_flat,
+            x_flat,
+            derivatives_flat.y,
+            derivatives_flat,
+        )
+    elif driver is not None:
+        f_hat_flat = driver(
+            t_flat,
+            x_flat,
+            derivatives_flat.y,
+            derivatives_flat,
+            pde,
+        )
+    else:
+        raise TypeError("ParabolicPDE.nonlinearity must be callable")
     if not torch.is_tensor(f_hat_flat) or f_hat_flat.shape != (L * B,):
         shape = None if not torch.is_tensor(f_hat_flat) else tuple(f_hat_flat.shape)
         raise ValueError(f"driver must return shape {(L * B,)}, got {shape}")

@@ -7,6 +7,7 @@ from neural_j.model.mlp import (
     canonical_activation_name,
 )
 from neural_j.model.space_time import (
+    FunctionalTerminalCondition,
     HardTerminalSpaceTimeModel,
     SpaceTimeModel,
     normalized_time_vector,
@@ -15,6 +16,7 @@ from neural_j.model.space_time import (
 __all__ = [
     "BatchedTimeLayerModel",
     "CenteredSoftplus",
+    "FunctionalTerminalCondition",
     "HardTerminalSpaceTimeModel",
     "ScalarMLP",
     "SpaceTimeModel",
