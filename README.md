@@ -15,14 +15,14 @@ experiments in the paper. It provides two related entry points:
 
 D2SRM approximates terminal-value fully nonlinear parabolic PDEs of the form
 
-\[
+```math
 \partial_t u
 + \frac12 \Delta u
 + f(t,x,u,\nabla_x u,D_x^2u)
 =0,
 \qquad
 u(T,x)=g(x),
-\]
+```
 
 on $[0,T]\times\mathbb R^d$.
 

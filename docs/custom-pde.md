@@ -10,30 +10,30 @@ instead of putting PDE logic in `scripts/`.
 
 The included problem is
 
-$$
+```math
 \partial_t u
 + \frac12 \Delta u
 + \alpha\left|\operatorname{tr}(D_x^2u)\right|
 - s(t,x)
 =0,
-$$
+```
 
 with the manufactured exact solution
 
-$$
+```math
 u^*(t,x)=\sin(t+b+v^\mathsf{T}x),
 \qquad
 v=\frac{(1,2,\ldots,d)}{\lVert(1,2,\ldots,d)\rVert_2}.
-$$
+```
 
 Writing $\theta=t+b+v^\mathsf{T}x$ and using $\lVert v\rVert_2=1$, the source
 and terminal condition are
 
-$$
+```math
 s(t,x)=\cos(\theta)-\frac12\sin(\theta)+\alpha|\sin(\theta)|,
 \qquad
 g(x)=\sin(T+b+v^\mathsf{T}x).
-$$
+```
 
 Substituting $u^*$ therefore gives zero residual. The specification requires
 $0\leq\alpha<\frac12$, which keeps the effective diffusion coefficient positive
@@ -180,9 +180,9 @@ space-time model is plotted at
 $t=0,T/2,T$; a time-layer model uses its first and middle grid layers plus the
 exact terminal condition. Its default line is
 
-$$
+```math
 x(s)=x_0+s\frac{v}{\lVert v\rVert_2},\qquad -2\leq s\leq2.
-$$
+```
 
 For example, select another slice range and set of times with:
 
