@@ -5,18 +5,18 @@ import copy
 import pytest
 import torch
 
-from neural_j.pde.g_brownian.case import generate_g_brownian_case
-from neural_j.pde.g_brownian import GBrownianPDE
-from neural_j.trainer.config import SolverConfig
-from neural_j.model.config import build_model
-from neural_j.pde.config import build_pde
+from d2srm.pde.g_brownian.case import generate_g_brownian_case
+from d2srm.pde.g_brownian import GBrownianPDE
+from d2srm.trainer.config import SolverConfig
+from d2srm.model.config import build_model
+from d2srm.pde.config import build_pde
 from tests.config_factory import make_config
-from neural_j.model.mlp import canonical_activation_name
-from neural_j.model.space_time import (
+from d2srm.model.mlp import canonical_activation_name
+from d2srm.model.space_time import (
     HardTerminalSpaceTimeModel,
     SpaceTimeModel,
 )
-from neural_j.utilities.time_input import broadcast_time_vector
+from d2srm.utilities.time_input import broadcast_time_vector
 
 
 def make_benchmark(

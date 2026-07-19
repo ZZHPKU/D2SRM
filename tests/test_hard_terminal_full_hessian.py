@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import torch
 
-from neural_j.pde.g_brownian.case import generate_g_brownian_case
-from neural_j.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
-from neural_j.evaluator.full_hessian import (
+from d2srm.pde.g_brownian.case import generate_g_brownian_case
+from d2srm.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
+from d2srm.evaluator.full_hessian import (
     ExactHessianRowProvider,
     FullHessianAccumulator,
     HardTerminalSpaceTimeHessianRowProvider,
@@ -12,8 +12,8 @@ from neural_j.evaluator.full_hessian import (
     accumulate_full_hessian_for_batch,
     prediction_hessian_row_provider,
 )
-from neural_j.model.space_time import HardTerminalSpaceTimeModel, SpaceTimeModel
-from neural_j.sampler.brownian import BrownianSampler
+from d2srm.model.space_time import HardTerminalSpaceTimeModel, SpaceTimeModel
+from d2srm.sampler.brownian import BrownianSampler
 
 
 def _objects(*, d: int = 3, N: int = 2, B: int = 2):

@@ -2,7 +2,7 @@ import pytest
 import pytest
 import torch
 
-from neural_j.sampler.brownian import BrownianSampler
+from d2srm.sampler.brownian import BrownianSampler
 
 
 def test_brownian_sampler_shapes_recurrence_and_grad_state():

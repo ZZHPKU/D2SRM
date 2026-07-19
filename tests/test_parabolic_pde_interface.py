@@ -3,30 +3,27 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-import neural_j.pde as pde_api
-from neural_j.trainer.config import SolverConfig
+import d2srm.pde as pde_api
+from d2srm.trainer.config import SolverConfig
 from tests.config_factory import make_config
-from neural_j.derivative_backend.func_backend import FuncDerivativeBackend
-from neural_j.pde.g_brownian import GBrownianPDE
-from neural_j.pde.examples.full_hessian import (
-    FullHessianExampleOracle,
-    FullHessianExamplePDE,
-)
-from neural_j.evaluator.checkpoint_selection import (
+from d2srm.derivative_backend.func_backend import FuncDerivativeBackend
+from d2srm.pde.g_brownian import GBrownianPDE
+from d2srm.evaluator.checkpoint_selection import (
     select_checkpoint_by_validation_loss,
     verify_selection_artifact,
 )
-from neural_j.evaluator.validation import validate
-from neural_j.model.batched_time_layers import BatchedTimeLayerModel
-from neural_j.model.space_time import SpaceTimeModel
-from neural_j.pde import (
+from d2srm.evaluator.validation import validate
+from d2srm.model.batched_time_layers import BatchedTimeLayerModel
+from d2srm.model.space_time import SpaceTimeModel
+from d2srm.pde import (
     DerivativeRequirements,
     HessianChannel,
 )
-from neural_j.residual.time_block import residual_time_block
-from neural_j.trainer.checkpoint import load_checkpoint
-from neural_j.trainer.experiment import build_training_components, run_training
-from neural_j.trainer.run_spec import RunSpec
+from d2srm.residual.time_block import residual_time_block
+from d2srm.trainer.checkpoint import load_checkpoint
+from d2srm.trainer.experiment import build_training_components, run_training
+from d2srm.trainer.run_spec import RunSpec
+from tests.pde_fixtures import DenseHessianOracle, DenseHessianPDE
 
 
 class QuadraticSpaceTime(SpaceTimeModel):
@@ -71,7 +68,7 @@ class TraceOnlyPDE:
 
 
 def test_pde_root_exports_contracts_only():
-    assert not hasattr(pde_api, "FullHessianExamplePDE")
+    assert not hasattr(pde_api, "CustomPDE")
     assert not hasattr(pde_api, "GBrownianPDE")
 
 
@@ -172,14 +169,14 @@ def test_batched_time_layer_full_hessian_matches_torch_func():
     torch.testing.assert_close(result.full_hessian, expected)
 
 
-def test_full_hessian_example_builds_full_backend_and_optional_oracle():
+def test_dense_hessian_problem_builds_full_backend_and_optional_oracle():
     cfg = small_config(d=3, T=0.5)
-    pde = FullHessianExamplePDE(
+    pde = DenseHessianPDE(
         d=3,
         T=0.5,
         x0=torch.zeros(3, dtype=torch.float64),
     )
-    oracle = FullHessianExampleOracle(pde)
+    oracle = DenseHessianOracle(pde)
     components = build_training_components(cfg, pde=pde, oracle=oracle)
     assert components["pde"] is pde
     assert components["oracle"] is oracle
@@ -219,7 +216,7 @@ def test_full_hessian_example_builds_full_backend_and_optional_oracle():
 def test_generic_hard_terminal_uses_autodiff_fallback_for_full_hessian():
     cfg = small_config(d=2, T=0.5)
     cfg.model.space_time_ansatz = "hard_terminal"
-    pde = FullHessianExamplePDE(
+    pde = DenseHessianPDE(
         d=2,
         T=0.5,
         x0=torch.zeros(2, dtype=torch.float64),
@@ -227,7 +224,7 @@ def test_generic_hard_terminal_uses_autodiff_fallback_for_full_hessian():
     components = build_training_components(
         cfg,
         pde=pde,
-        oracle=FullHessianExampleOracle(pde),
+        oracle=DenseHessianOracle(pde),
     )
     batch = components["sampler"].sample_val_batch()
     result = residual_time_block(

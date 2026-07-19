@@ -2,11 +2,11 @@ import pytest
 import torch
 from torch import nn
 
-from neural_j.pde.g_brownian.case import generate_g_brownian_case
-from neural_j.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
-from neural_j.trainer.config import SolverConfig
+from d2srm.pde.g_brownian.case import generate_g_brownian_case
+from d2srm.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
+from d2srm.trainer.config import SolverConfig
 from tests.config_factory import make_config
-from neural_j.evaluator.full_hessian import (
+from d2srm.evaluator.full_hessian import (
     BatchedTimeLayerHessianRowProvider,
     ExactHessianRowProvider,
     FullHessianAccumulator,
@@ -14,11 +14,11 @@ from neural_j.evaluator.full_hessian import (
     accumulate_full_hessian_for_batch,
     symmetric_row_pair_schedule,
 )
-from neural_j.evaluator.validation import validate
-from neural_j.model.batched_time_layers import BatchedTimeLayerModel
-from neural_j.model.space_time import SpaceTimeModel
-from neural_j.sampler.batch import BrownianBatch
-from neural_j.trainer.experiment import build_training_components
+from d2srm.evaluator.validation import validate
+from d2srm.model.batched_time_layers import BatchedTimeLayerModel
+from d2srm.model.space_time import SpaceTimeModel
+from d2srm.sampler.batch import BrownianBatch
+from d2srm.trainer.experiment import build_training_components
 
 
 def _symmetric_matrix(d: int, seed: int) -> torch.Tensor:

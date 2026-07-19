@@ -1,17 +1,17 @@
 import pytest
 import torch
 
-from neural_j.trainer.config import SolverConfig
-from neural_j.trainer.config import resolve_device
-from neural_j.trainer.experiment import validate_solver_config
-from neural_j.trainer.logging import runtime_log_fields
-from neural_j.pde.g_brownian.config import build_g_brownian_pde
+from d2srm.trainer.config import SolverConfig
+from d2srm.trainer.config import resolve_device
+from d2srm.trainer.experiment import validate_solver_config
+from d2srm.trainer.logging import runtime_log_fields
+from d2srm.pde.g_brownian.config import build_g_brownian_pde
 from tests.config_factory import make_config
-from neural_j.derivative_backend.outputs import DerivativeBundle
-from neural_j.residual.terminal_mode import terminal_loss
-from neural_j.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
-from neural_j.model.space_time import SpaceTimeModel
-from neural_j.sampler.brownian import BrownianSampler
+from d2srm.derivative_backend.outputs import DerivativeBundle
+from d2srm.residual.terminal_mode import terminal_loss
+from d2srm.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
+from d2srm.model.space_time import SpaceTimeModel
+from d2srm.sampler.brownian import BrownianSampler
 
 
 def cpu_config(**overrides):

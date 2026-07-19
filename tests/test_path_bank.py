@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from neural_j.evaluator.path_bank import (
+from d2srm.evaluator.path_bank import (
     generate_union_grid_path_banks,
     load_path_bank,
 )

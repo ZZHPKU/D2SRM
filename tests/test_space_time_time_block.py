@@ -2,8 +2,8 @@ import pytest
 import torch
 from torch import nn
 
-from neural_j.derivative_backend.func_backend import FuncDerivativeBackend
-from neural_j.model.space_time import SpaceTimeModel
+from d2srm.derivative_backend.func_backend import FuncDerivativeBackend
+from d2srm.model.space_time import SpaceTimeModel
 
 
 class TimeScaledQuadratic(SpaceTimeModel):

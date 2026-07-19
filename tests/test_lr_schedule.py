@@ -5,11 +5,11 @@ import math
 import pytest
 import torch
 
-from neural_j.trainer.config import SolverConfig
-from neural_j.trainer.experiment import validate_solver_config
-from neural_j.trainer.config import LearningRateChange
+from d2srm.trainer.config import SolverConfig
+from d2srm.trainer.experiment import validate_solver_config
+from d2srm.trainer.config import LearningRateChange
 from tests.config_factory import make_config
-from neural_j.trainer.lr_schedule import (
+from d2srm.trainer.lr_schedule import (
     canonical_lr_schedule,
     lr_for_step,
     optimizer_learning_rate,

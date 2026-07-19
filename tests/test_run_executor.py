@@ -5,15 +5,15 @@ import copy
 import pytest
 import torch
 
-import neural_j.trainer.executor as executor_module
-from neural_j.pde.g_brownian.case import generate_g_brownian_case, save_case
-from neural_j.trainer.config import SolverConfig
-from neural_j.trainer.config import LearningRateChange
+import d2srm.trainer.executor as executor_module
+from d2srm.pde.g_brownian.case import generate_g_brownian_case, save_case
+from d2srm.trainer.config import SolverConfig
+from d2srm.trainer.config import LearningRateChange
 from tests.config_factory import make_config
-from neural_j.evaluator.checkpoint_selection import select_checkpoint_by_validation_loss
-from neural_j.trainer.executor import execute_training_run
-from neural_j.trainer.history import read_history
-from neural_j.trainer.run_spec import RunSpec
+from d2srm.evaluator.checkpoint_selection import select_checkpoint_by_validation_loss
+from d2srm.trainer.executor import execute_training_run
+from d2srm.trainer.history import read_history
+from d2srm.trainer.run_spec import RunSpec
 
 
 def _config() -> SolverConfig:

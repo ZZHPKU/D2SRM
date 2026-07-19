@@ -3,7 +3,7 @@ import importlib.util
 import pytest
 import yaml
 
-from neural_j.trainer.config import (
+from d2srm.trainer.config import (
     SolverConfig,
     load_global_config,
     load_solver_config,
@@ -48,10 +48,11 @@ def test_complete_solver_loader_requires_an_explicit_pde_section():
 
 
 def test_removed_packages_and_modules_have_no_compatibility_imports():
-    assert importlib.util.find_spec("neural_j.config") is None
-    assert importlib.util.find_spec("neural_j.experiment") is None
-    assert importlib.util.find_spec("neural_j._config_io") is None
-    assert importlib.util.find_spec("neural_j.time_normalization") is None
+    assert importlib.util.find_spec("neural_j") is None
+    assert importlib.util.find_spec("d2srm.config") is None
+    assert importlib.util.find_spec("d2srm.experiment") is None
+    assert importlib.util.find_spec("d2srm._config_io") is None
+    assert importlib.util.find_spec("d2srm.time_normalization") is None
 
 
 @pytest.mark.parametrize("section", list(default_mapping()))

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from neural_j.trainer.config import SolverConfig, load_global_config
-from neural_j.pde.g_brownian.config import GBrownianConfig
+from d2srm.trainer.config import SolverConfig, load_global_config
+from d2srm.pde.g_brownian.config import GBrownianConfig
 
 
 ROOT = Path(__file__).parents[1]

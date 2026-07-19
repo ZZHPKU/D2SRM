@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from neural_j.model.batched_time_layers import BatchedTimeLayerModel
+from d2srm.model.batched_time_layers import BatchedTimeLayerModel
 
 
 def test_fixed_jet_values_support_unsorted_and_repeated_layer_ids():

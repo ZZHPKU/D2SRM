@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from neural_j.trainer.run_spec import RunSpec, run_spec_from_mapping, validate_run_spec
+from d2srm.trainer.run_spec import RunSpec, run_spec_from_mapping, validate_run_spec
 
 
 def test_run_spec_mapping_is_strict_and_round_trips():

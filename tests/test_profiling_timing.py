@@ -6,13 +6,13 @@ import pytest
 import torch
 from torch import nn
 
-from neural_j.trainer.config import SolverConfig
+from d2srm.trainer.config import SolverConfig
 from tests.config_factory import make_config
-from neural_j.derivative_backend.outputs import TimeBlockDerivativeBundle
-from neural_j.residual.time_block import TimeBlockResidualResult
-from neural_j.sampler.batch import BrownianBatch
-from neural_j.trainer import loop as trainer_loop
-from neural_j.trainer import timing
+from d2srm.derivative_backend.outputs import TimeBlockDerivativeBundle
+from d2srm.residual.time_block import TimeBlockResidualResult
+from d2srm.sampler.batch import BrownianBatch
+from d2srm.trainer import loop as trainer_loop
+from d2srm.trainer import timing
 
 
 def test_cpu_region_profiler_accumulates_wall_time_and_finalizes_once(monkeypatch):

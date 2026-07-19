@@ -3,11 +3,11 @@ import math
 import pytest
 import torch
 
-from neural_j.trainer.config import SolverConfig
+from d2srm.trainer.config import SolverConfig
 from tests.config_factory import make_config
-from neural_j.evaluator.validation import validate
-from neural_j.trainer.experiment import build_training_components
-from neural_j.trainer.loop import train_step
+from d2srm.evaluator.validation import validate
+from d2srm.trainer.experiment import build_training_components
+from d2srm.trainer.loop import train_step
 
 
 pytestmark = pytest.mark.skipif(

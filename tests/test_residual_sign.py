@@ -1,10 +1,10 @@
 import torch
 from torch import nn
 
-from neural_j.derivative_backend.func_backend import FuncDerivativeBackend
-from neural_j.model.space_time import SpaceTimeModel
-from neural_j.residual.time_block import residual_time_block
-from neural_j.sampler.batch import BrownianBatch
+from d2srm.derivative_backend.func_backend import FuncDerivativeBackend
+from d2srm.model.space_time import SpaceTimeModel
+from d2srm.residual.time_block import residual_time_block
+from d2srm.sampler.batch import BrownianBatch
 
 
 class QuadraticSpaceTime(SpaceTimeModel):

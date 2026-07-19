@@ -3,14 +3,14 @@ import copy
 import pytest
 import torch
 
-from neural_j.pde.g_brownian import GBrownianPDE
-from neural_j.model.config import build_model
-from neural_j.pde.g_brownian.config import build_g_brownian_pde
-from neural_j.trainer.config import SolverConfig
+from d2srm.pde.g_brownian import GBrownianPDE
+from d2srm.model.config import build_model
+from d2srm.pde.g_brownian.config import build_g_brownian_pde
+from d2srm.trainer.config import SolverConfig
 from tests.config_factory import make_config
-from neural_j.derivative_backend.func_backend import FuncDerivativeBackend
-from neural_j.sampler.brownian import BrownianSampler
-from neural_j.trainer.loop import train_step
+from d2srm.derivative_backend.func_backend import FuncDerivativeBackend
+from d2srm.sampler.brownian import BrownianSampler
+from d2srm.trainer.loop import train_step
 
 
 def make_case(*, mode: str, terminal_mode: str):

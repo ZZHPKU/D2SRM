@@ -6,20 +6,20 @@ from pathlib import Path
 import pytest
 import torch
 
-import neural_j.evaluator.full_hessian_test as full_hessian_test_module
-from neural_j.trainer.config import SolverConfig
+import d2srm.evaluator.full_hessian_test as full_hessian_test_module
+from d2srm.trainer.config import SolverConfig
 from tests.config_factory import make_config
-from neural_j.evaluator.checkpoint_selection import (
+from d2srm.evaluator.checkpoint_selection import (
     select_checkpoint_by_validation_loss,
 )
-from neural_j.evaluator.full_hessian_test import (
+from d2srm.evaluator.full_hessian_test import (
     FULL_HESSIAN_TEST_FIELDS,
     _validate_full_hessian_metrics,
     evaluate_selected_checkpoint_on_full_hessian_test_bank,
 )
-from neural_j.evaluator.path_bank import save_path_bank, sha256_file
-from neural_j.trainer.executor import execute_training_run
-from neural_j.trainer.run_spec import RunSpec
+from d2srm.evaluator.path_bank import save_path_bank, sha256_file
+from d2srm.trainer.executor import execute_training_run
+from d2srm.trainer.run_spec import RunSpec
 
 
 def test_full_hessian_metric_validation_requires_finite_fields() -> None:

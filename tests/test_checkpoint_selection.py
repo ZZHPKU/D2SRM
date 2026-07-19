@@ -6,16 +6,16 @@ from pathlib import Path
 import pytest
 import torch
 
-import neural_j.evaluator.checkpoint_selection as selection_module
-from neural_j.trainer.config import SolverConfig
+import d2srm.evaluator.checkpoint_selection as selection_module
+from d2srm.trainer.config import SolverConfig
 from tests.config_factory import make_config
-from neural_j.evaluator.checkpoint_selection import (
+from d2srm.evaluator.checkpoint_selection import (
     select_checkpoint_by_validation_loss,
     verify_selection_artifact,
 )
-from neural_j.evaluator.path_bank import load_path_bank, save_path_bank
-from neural_j.trainer.executor import execute_training_run
-from neural_j.trainer.run_spec import RunSpec
+from d2srm.evaluator.path_bank import load_path_bank, save_path_bank
+from d2srm.trainer.executor import execute_training_run
+from d2srm.trainer.run_spec import RunSpec
 
 
 def _completed_run(tmp_path):

@@ -10,17 +10,17 @@ import pytest
 import torch
 import yaml
 
-import scripts.run_experiment as run_experiment_module
-from neural_j.pde.g_brownian.case import generate_g_brownian_case, save_case
-from neural_j.evaluator.path_bank import load_path_bank, sha256_file
-from scripts.collect_results import collect
-from scripts.estimate_memory import estimate, estimate_full_hessian
-from scripts.run_experiment import load_suite, prepare_suite, run_suite, workload_config
+import scripts.g_brownian.run as run_experiment_module
+from d2srm.pde.g_brownian.case import generate_g_brownian_case, save_case
+from d2srm.evaluator.path_bank import load_path_bank, sha256_file
+from scripts.g_brownian.collect_results import collect
+from scripts.g_brownian.estimate_memory import estimate, estimate_full_hessian
+from scripts.g_brownian.run import load_suite, prepare_suite, run_suite, workload_config
 
 
 ROOT = Path(__file__).parents[1]
 G_BROWNIAN_EXPERIMENTS = (
-    ROOT / "neural_j" / "pde" / "g_brownian" / "experiments"
+    ROOT / "src" / "d2srm" / "pde" / "g_brownian" / "experiments"
 )
 
 
@@ -81,6 +81,40 @@ def test_paper_specs_match_the_reported_workload_matrix():
         assert base["sampler"]["device_batch_size"] is None
         assert base["sampler"]["val_device_batch_size"] is None
         assert all(not Path(run["case_file"]).is_absolute() for run in raw["runs"])
+
+
+@pytest.mark.parametrize("experiment_id", [1, 2, 3])
+def test_prepare_cli_maps_paper_experiment_to_frozen_spec(
+    monkeypatch,
+    tmp_path,
+    experiment_id,
+):
+    calls = []
+
+    def fake_prepare_suite(config, output):
+        calls.append((config, output))
+        return output / "manifest.json"
+
+    monkeypatch.setattr(run_experiment_module, "prepare_suite", fake_prepare_suite)
+    output = tmp_path / f"experiment_{experiment_id}"
+
+    assert run_experiment_module.main(
+        [
+            "prepare",
+            "--experiment",
+            str(experiment_id),
+            "--output",
+            str(output),
+        ]
+    ) == 0
+    assert calls == [
+        (
+            G_BROWNIAN_EXPERIMENTS
+            / "paper"
+            / f"experiment_{experiment_id}.yaml",
+            output,
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -330,7 +364,7 @@ def test_committed_paper_data_rebuilds_all_figures(tmp_path):
     completed = subprocess.run(
         [
             sys.executable,
-            str(ROOT / "scripts" / "plot_results.py"),
+            str(ROOT / "scripts" / "g_brownian" / "plot_results.py"),
             "--data-dir",
             str(ROOT / "results" / "paper"),
             "--output-dir",
@@ -370,7 +404,7 @@ def test_plotter_selects_terminal_figure_from_experiment_1_only(tmp_path):
     completed = subprocess.run(
         [
             sys.executable,
-            str(ROOT / "scripts" / "plot_results.py"),
+            str(ROOT / "scripts" / "g_brownian" / "plot_results.py"),
             "--data-dir",
             str(data_dir),
             "--output-dir",

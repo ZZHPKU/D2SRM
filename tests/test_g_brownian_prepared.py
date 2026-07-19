@@ -7,17 +7,17 @@ from dataclasses import FrozenInstanceError
 import pytest
 import torch
 
-from neural_j.pde.g_brownian.case import (
+from d2srm.pde.g_brownian.case import (
     CASE_SCHEMA_VERSION,
     GBrownianCase,
     generate_g_brownian_case,
     load_case,
     save_case,
 )
-from neural_j.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
-from neural_j.pde.g_brownian.derivatives import g_brownian_mode_coefficients
-from neural_j.pde.g_brownian.config import GBrownianConfig, build_g_brownian_pde
-from neural_j.derivative_backend.outputs import DerivativeBundle
+from d2srm.pde.g_brownian import GBrownianPDE, GBrownianSolutionOracle
+from d2srm.pde.g_brownian.derivatives import g_brownian_mode_coefficients
+from d2srm.pde.g_brownian.config import GBrownianConfig, build_g_brownian_pde
+from d2srm.derivative_backend.outputs import DerivativeBundle
 
 
 def _benchmark(

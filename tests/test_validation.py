@@ -6,15 +6,15 @@ import pytest
 import torch
 from torch import nn
 
-import neural_j.evaluator.validation as validation_module
-from neural_j.trainer.config import SolverConfig
+import d2srm.evaluator.validation as validation_module
+from d2srm.trainer.config import SolverConfig
 from tests.config_factory import make_config
-from neural_j.derivative_backend.outputs import TimeBlockDerivativeBundle
-from neural_j.evaluator.metrics import left_endpoint_error_tensors
-from neural_j.model.batched_time_layers import BatchedTimeLayerModel
-from neural_j.model.space_time import SpaceTimeModel
-from neural_j.residual.time_block import TimeBlockResidualResult
-from neural_j.sampler.batch import BrownianBatch
+from d2srm.derivative_backend.outputs import TimeBlockDerivativeBundle
+from d2srm.evaluator.metrics import left_endpoint_error_tensors
+from d2srm.model.batched_time_layers import BatchedTimeLayerModel
+from d2srm.model.space_time import SpaceTimeModel
+from d2srm.residual.time_block import TimeBlockResidualResult
+from d2srm.sampler.batch import BrownianBatch
 
 
 class ZeroBenchmark:

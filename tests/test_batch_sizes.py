@@ -1,14 +1,14 @@
 import pytest
 import torch
 
-from neural_j.sampler.config import (
+from d2srm.sampler.config import (
     effective_train_batch_sizes,
     effective_val_batch_sizes,
     microbatch_sizes,
 )
-from neural_j.trainer.config import SolverConfig
-from neural_j.trainer.experiment import validate_solver_config
-from neural_j.trainer.logging import runtime_log_fields
+from d2srm.trainer.config import SolverConfig
+from d2srm.trainer.experiment import validate_solver_config
+from d2srm.trainer.logging import runtime_log_fields
 from tests.config_factory import make_config
 
 

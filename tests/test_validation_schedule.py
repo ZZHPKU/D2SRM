@@ -6,11 +6,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from neural_j.trainer.config import SolverConfig
+from d2srm.trainer.config import SolverConfig
 from tests.config_factory import make_config
-from neural_j.pde import DerivativeRequirements
-from neural_j.trainer import executor as executor_module
-from neural_j.trainer import experiment as experiment_module
+from d2srm.pde import DerivativeRequirements
+from d2srm.trainer import executor as executor_module
+from d2srm.trainer import experiment as experiment_module
 
 
 def _install_isolated_training(monkeypatch):

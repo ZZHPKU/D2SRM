@@ -7,11 +7,11 @@ from pathlib import Path
 import pytest
 import torch
 
-from neural_j.pde.g_brownian.case import generate_g_brownian_case, save_case
-from neural_j.trainer.config import SolverConfig
-from neural_j.model.config import build_model
-from neural_j.pde.config import build_pde
-from neural_j.trainer.checkpoint import (
+from d2srm.pde.g_brownian.case import generate_g_brownian_case, save_case
+from d2srm.trainer.config import SolverConfig
+from d2srm.model.config import build_model
+from d2srm.pde.config import build_pde
+from d2srm.trainer.checkpoint import (
     CHECKPOINT_SCHEMA_VERSION,
     load_checkpoint,
     load_checkpoint_payload,

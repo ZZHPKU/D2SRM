@@ -6,17 +6,17 @@ from pathlib import Path
 import pytest
 import torch
 
-from neural_j.trainer.config import SolverConfig
+from d2srm.trainer.config import SolverConfig
 from tests.config_factory import make_config
-from neural_j.evaluator.checkpoint_selection import (
+from d2srm.evaluator.checkpoint_selection import (
     select_checkpoint_by_validation_loss,
 )
-from neural_j.evaluator.held_out_test import (
+from d2srm.evaluator.held_out_test import (
     evaluate_selected_checkpoint_on_test_bank,
 )
-from neural_j.evaluator.path_bank import save_path_bank
-from neural_j.trainer.executor import execute_training_run
-from neural_j.trainer.run_spec import RunSpec
+from d2srm.evaluator.path_bank import save_path_bank
+from d2srm.trainer.executor import execute_training_run
+from d2srm.trainer.run_spec import RunSpec
 
 
 def test_held_out_test_evaluates_only_selected_checkpoint_on_frozen_bank(tmp_path):
