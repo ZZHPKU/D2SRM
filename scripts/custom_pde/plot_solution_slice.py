@@ -58,13 +58,61 @@ def _checkpoint_path(run: Path, checkpoint: str | Path | None) -> Path:
     return resolved
 
 
-def _validated_times(values: Sequence[float] | None, *, T: float) -> tuple[float, ...]:
-    selected = tuple(values) if values else (0.0, 0.5 * T, T)
+def _time_layer_index(time: float, *, T: float, grid_steps: int) -> int | None:
+    tolerance = 1e-9
+    if math.isclose(time, T, rel_tol=tolerance, abs_tol=tolerance):
+        return None
+    scaled = time * grid_steps / T
+    index = round(scaled)
+    if not math.isclose(scaled, index, rel_tol=tolerance, abs_tol=tolerance):
+        raise ValueError("time-layer slice times must coincide with the time grid")
+    if not 0 <= index < grid_steps:
+        raise ValueError("time-layer slice index is outside the modeled layers")
+    return index
+
+
+def _validated_times(
+    values: Sequence[float] | None,
+    *,
+    T: float,
+    model_mode: str,
+    grid_steps: int,
+) -> tuple[float, ...]:
+    if values:
+        selected = tuple(values)
+    elif model_mode == "time_layers":
+        selected = tuple(
+            dict.fromkeys((0.0, (grid_steps // 2) * T / grid_steps, T))
+        )
+    else:
+        selected = (0.0, 0.5 * T, T)
     if any(not math.isfinite(value) or not 0.0 <= value <= T for value in selected):
         raise ValueError("slice times must be finite values in [0, T]")
     if len(set(selected)) != len(selected):
         raise ValueError("slice times must be unique")
+    if model_mode == "time_layers":
+        for value in selected:
+            _time_layer_index(value, T=T, grid_steps=grid_steps)
     return tuple(sorted(selected))
+
+
+def _predicted_value(
+    *,
+    model,
+    cfg,
+    pde,
+    time: float,
+    x: torch.Tensor,
+) -> torch.Tensor:
+    if math.isclose(time, pde.T, rel_tol=1e-9, abs_tol=1e-9):
+        if cfg.loss.terminal_mode == "exact_terminal":
+            return pde.terminal(x)
+    if cfg.model.mode == "time_layers":
+        layer = _time_layer_index(time, T=pde.T, grid_steps=cfg.grid.N)
+        if layer is None:
+            raise RuntimeError("time-layer terminal value requires exact_terminal")
+        return model.value_at(layer, x)
+    return model.value_at(time, x)
 
 
 def _save_figure(
@@ -141,7 +189,12 @@ def plot_solution_slice(
     )
     model.eval()
 
-    selected_times = _validated_times(times, T=pde.T)
+    selected_times = _validated_times(
+        times,
+        T=pde.T,
+        model_mode=cfg.model.mode,
+        grid_steps=cfg.grid.N,
+    )
     slice_coordinate = torch.linspace(lower, upper, points, device=device, dtype=dtype)
     direction = pde.direction / torch.linalg.vector_norm(pde.direction)
     x = pde.x0[None, :] + slice_coordinate[:, None] * direction[None, :]
@@ -149,7 +202,13 @@ def plot_solution_slice(
     curves: list[tuple[float, list[float], list[float], list[float]]] = []
     with torch.no_grad():
         for time in selected_times:
-            predicted = model.value_at(time, x)
+            predicted = _predicted_value(
+                model=model,
+                cfg=cfg,
+                pde=pde,
+                time=time,
+                x=x,
+            )
             exact = oracle.exact_u(time, x)
             absolute_error = (predicted - exact).abs()
             predicted_values = predicted.detach().cpu().tolist()

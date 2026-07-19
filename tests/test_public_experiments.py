@@ -267,7 +267,6 @@ def test_memory_estimator_rejects_batches_that_would_be_truncated(tmp_path):
             workload_id="st_hard",
             device_batch_size=5,
             validation_device_batch_size=2,
-            target_device_batch_size=None,
         )
     with pytest.raises(ValueError, match="validation global batch"):
         estimate(
@@ -275,22 +274,12 @@ def test_memory_estimator_rejects_batches_that_would_be_truncated(tmp_path):
             workload_id="st_hard",
             device_batch_size=2,
             validation_device_batch_size=9,
-            target_device_batch_size=None,
-        )
-    with pytest.raises(ValueError, match="measured global batch"):
-        estimate(
-            suite=suite,
-            workload_id="st_hard",
-            device_batch_size=2,
-            validation_device_batch_size=2,
-            target_device_batch_size=5,
         )
     with pytest.raises(ValueError, match="frozen test path bank"):
         estimate_full_hessian(
             suite=suite,
             workload_id="st_hard",
             device_batch_size=9,
-            target_device_batch_size=None,
         )
 
 

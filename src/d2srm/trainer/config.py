@@ -102,7 +102,7 @@ def resolve_device(cfg: RuntimeConfig) -> torch.device:
             raise ValueError(
                 "runtime.device='cuda' requires torch.cuda.is_available() == True"
             )
-        return torch.device("cuda")
+        return torch.device("cuda", torch.cuda.current_device())
     if cfg.device == "cpu":
         return torch.device("cpu")
     raise ValueError(f"Unsupported runtime.device: {cfg.device}")

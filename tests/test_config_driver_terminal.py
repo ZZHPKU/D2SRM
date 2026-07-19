@@ -34,8 +34,9 @@ def test_runtime_device_contract_default_cuda_and_cpu_override(monkeypatch):
     cfg = make_config()
     assert cfg.runtime.device == "cuda"
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
     validate_solver_config(cfg)
-    assert resolve_device(cfg.runtime).type == "cuda"
+    assert resolve_device(cfg.runtime) == torch.device("cuda:2")
 
     cfg.runtime.device = "cpu"
     validate_solver_config(cfg)

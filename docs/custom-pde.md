@@ -6,27 +6,6 @@ The equation, its serializable parameters, and its exact solution live in
 saved run. To add a more complicated PDE, start by changing the source module
 instead of putting PDE logic in `scripts/`.
 
-## Supported Problem Class
-
-The public interface represents terminal-value equations
-
-$$
-\partial_t u
-+ \frac12 \Delta u
-+ f(t,x,u,\nabla_x u,D_x^2u)
-=0,
-\qquad
-u(T,x)=g(x),
-$$
-
-on $[0,T]\times\mathbb R^d$, using the reference process
-$X_t=x_0+W_t$. The current solver does not provide spatial boundary
-conditions, a different forward diffusion, or a random initial state.
-
-The G-Brownian paper workflow under `scripts/g_brownian/` is deliberately
-separate. A custom PDE does not need a paper experiment number, frozen case, or
-registration with that runner.
-
 ## Reference Problem
 
 The included problem is
@@ -76,6 +55,19 @@ The implementation is split by responsibility:
 Run commands from the repository root with the project environment activated.
 The solve destination must be new or empty.
 
+`solve.py` does not define numerical CLI defaults. Configuration comes from
+three owning sources:
+
+- solver and runtime values come from
+  [`configs/default.yaml`](../configs/default.yaml);
+- PDE geometry and coefficients come from `CustomPDESpec`;
+- model initialization and checkpoint defaults come from `RunSpec`.
+
+Only CLI options supplied explicitly override those values. Consequently, the
+following command uses `configs/default.yaml` unchanged, including its current
+CUDA, `float32`, grid, model, sampler, training, and validation settings. It
+also uses the reference PDE defaults listed above.
+
 ```bash
 CUSTOM_RUN=outputs/custom_pde/example
 
@@ -84,54 +76,128 @@ python scripts/custom_pde/plot_diagnostics.py --run-dir "$CUSTOM_RUN"
 python scripts/custom_pde/plot_solution_slice.py --run-dir "$CUSTOM_RUN"
 ```
 
-The solve defaults to CPU and `float64`. It is a compact demonstration, not a
-paper benchmark. Useful overrides include:
+You can override the relevant solver values explicitly:
+
+```bash
+CPU_RUN=outputs/custom_pde/cpu_example
+
+python scripts/custom_pde/solve.py \
+  --output "$CPU_RUN" \
+  --device cpu \
+  --dtype float64 \
+  --grid-steps 4 \
+  --train-steps 2 \
+  --global-batch-size 4 \
+  --device-batch-size 2 \
+  --validation-paths 8 \
+  --validation-device-batch-size 2 \
+  --validation-frequency 1 \
+  --checkpoint-frequency 1 \
+  --hidden-layers 1 \
+  --width 8
+```
+
+PDE flags such as `--dimension`, `--terminal-time`,
+`--trace-abs-coefficient`, and `--phase-offset` override `CustomPDESpec`. If
+only `--dimension` changes, `x0` becomes a zero vector of that dimension; an
+explicit `--x0` must contain exactly `--dimension` values. Use `--help` for the
+complete override list.
+
+### Choose A Workload
+
+`--workload` selects one of the paper-style model and terminal-treatment
+presets below. All four workloads solve the same custom PDE; they change only
+the solution parameterization and treatment of the terminal condition.
+
+| Workload | Model | Terminal treatment |
+|---|---|---|
+| `tl_exact` | Independent spatial networks on the time grid | Substitute the exact terminal value |
+| `st_plain_exact` | One unconstrained space-time network | Substitute the exact terminal value only in the last residual |
+| `st_network` | One unconstrained space-time network | Predict the terminal value and penalize terminal value and gradient errors |
+| `st_hard` | One hard-terminal space-time network | Enforce the terminal condition through the ansatz |
+
+For example:
 
 ```bash
 python scripts/custom_pde/solve.py \
-  --output outputs/custom_pde/d4 \
-  --dimension 4 \
-  --x0 0 0 0 0 \
-  --terminal-time 0.5 \
-  --trace-abs-coefficient 0.2 \
-  --grid-steps 10 \
-  --train-steps 100 \
-  --global-batch-size 32 \
-  --device-batch-size 8
+  --output outputs/custom_pde/st_hard \
+  --workload st_hard
 ```
 
-`--x0` must contain exactly `--dimension` values. Use `--help` on any script
-for the complete option list.
+The workload is applied atomically after loading `configs/default.yaml` and
+before explicit CLI overrides such as `--hidden-layers` and `--width`.
+`st_network` uses `lambda_E=lambda_G=1`; these are reference weights rather
+than universal choices for PDEs with differently scaled terminal data. When
+`--workload` is omitted, no preset is applied and the model and loss settings
+come directly from `configs/default.yaml`.
 
-The persistent run contains the standard checkpoint, configuration, history,
-metrics, and problem-identity artifacts. `solve.py` also writes
-`problem_spec.json`, which is the source-defined information needed to rebuild
-this custom problem.
+### Plot Training Diagnostics
 
-By default both plotting scripts write PNG and PDF files to
-`$CUSTOM_RUN/figures/`. The diagnostics script produces loss, relative-error,
-and runtime curves. The slice script loads `final_checkpoint.pt`, compares the
-model with the exact solution at $t=0,T/2,T$, and writes both a figure and
-`solution_slice.csv`. Its default line is
+Run the diagnostics plotter after `solve.py` has completed:
+
+```bash
+python scripts/custom_pde/plot_diagnostics.py \
+  --run-dir "$CUSTOM_RUN"
+```
+
+`--run-dir` is the persistent output directory passed to `solve.py`, not its
+`figures/` subdirectory. The plotter reads `history.jsonl`, `config.json`,
+`problem.json`, and `final_metrics.json`; it does not load a checkpoint or run
+new model evaluations. By default it writes both PNG and PDF files under
+`$CUSTOM_RUN/figures/`:
+
+| Output | Contents |
+|---|---|
+| `loss_curves` | Per-step training loss and periodic/final validation losses |
+| `error_curves` | Available validation `RelRMSE` values for the solution and its derivatives |
+| `runtime_curves` | Step time, training throughput, and CUDA peak allocated memory in MiB when recorded |
+| `plot_manifest.json` | Input hashes, record counts, plotted error fields, and generated filenames |
+
+`error_curves` is omitted when the history contains no exact-solution relative
+errors, for example when solving a custom problem without an oracle. The CUDA
+memory panel is omitted for CPU runs or when peak-memory logging was disabled.
+The loss and runtime figures are still generated from the available training
+records.
+
+Use `--output-dir` to choose another destination. Repeat `--format` to select
+one or both supported formats; supplying it once generates only that format:
+
+```bash
+python scripts/custom_pde/plot_diagnostics.py \
+  --run-dir "$CUSTOM_RUN" \
+  --output-dir outputs/custom_pde/diagnostics \
+  --format png
+```
+
+The command prints the complete plot manifest as JSON to standard output.
+
+### Plot A Solution Slice
+
+The slice plotter loads `final_checkpoint.pt` by default and compares the model
+with the exact solution along a one-dimensional spatial line. It writes PNG
+and PDF figures plus `solution_slice.csv` under `$CUSTOM_RUN/figures/`. A
+space-time model is plotted at
+$t=0,T/2,T$; a time-layer model uses its first and middle grid layers plus the
+exact terminal condition. Its default line is
 
 $$
 x(s)=x_0+s\frac{v}{\lVert v\rVert_2},\qquad -2\leq s\leq2.
 $$
 
-For example, select another checkpoint and slice range with:
+For example, select another slice range and set of times with:
 
 ```bash
 python scripts/custom_pde/plot_solution_slice.py \
   --run-dir "$CUSTOM_RUN" \
-  --checkpoint checkpoints/checkpoint_step_00000100.pt \
   --span -1 1 \
   --time 0 \
   --time 1
 ```
 
-Both plotters write manifests containing the problem fingerprint and hashes of
-their inputs. A solution-slice plot refuses to load a specification whose
-identity differs from the saved run.
+`--checkpoint` can select a periodic checkpoint when the solve used
+`--checkpoint-frequency`; otherwise the plotter loads `final_checkpoint.pt`.
+For a time-layer model, every explicit `--time` must be a grid time or the
+terminal time.
 
 ## Adapt The Source Problem
 

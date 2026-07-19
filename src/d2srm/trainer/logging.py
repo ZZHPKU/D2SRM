@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import math
 import os
+import sys
+from typing import TextIO
 
 import torch
 
@@ -25,6 +28,128 @@ class ListLogger(MetricLogger):
 
     def log(self, step: int, metrics: dict[str, object]) -> None:
         self.records.append({"step": step, **metrics})
+
+
+class ConsoleLogger(MetricLogger):
+    """Print a compact view of training events while history keeps full records."""
+
+    def __init__(
+        self,
+        *,
+        total_steps: int,
+        train_frequency: int | None,
+        prefix: str | None = None,
+        stream: TextIO | None = None,
+    ) -> None:
+        if isinstance(total_steps, bool) or not isinstance(total_steps, int):
+            raise TypeError("total_steps must be an integer")
+        if total_steps < 0:
+            raise ValueError("total_steps must be non-negative")
+        if train_frequency is not None and (
+            isinstance(train_frequency, bool)
+            or not isinstance(train_frequency, int)
+            or train_frequency <= 0
+        ):
+            raise ValueError("train_frequency must be positive or null")
+        if prefix is not None and (not isinstance(prefix, str) or not prefix.strip()):
+            raise TypeError("prefix must be a non-empty string or null")
+        self.total_steps = total_steps
+        self.train_frequency = train_frequency
+        self.prefix = prefix.strip() if prefix is not None else None
+        self.stream = sys.stderr if stream is None else stream
+        self._resume_step: int | None = None
+
+    def _tag(self, event: str) -> str:
+        prefix = f"[{self.prefix}]" if self.prefix is not None else ""
+        return f"{prefix}[{event}]"
+
+    @staticmethod
+    def _finite_number(metrics: dict[str, object], key: str) -> float | None:
+        value = metrics.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        normalized = float(value)
+        return normalized if math.isfinite(normalized) else None
+
+    def _write(self, event: str, fields: list[str]) -> None:
+        print(self._tag(event), *fields, file=self.stream, flush=True)
+
+    def _log_run_start(self, metrics: dict[str, object]) -> None:
+        fields = [f"steps={self.total_steps}"]
+        for key, label in (
+            ("config/device_resolved", "device"),
+            ("config/dtype", "dtype"),
+            ("config/global_batch_size", "train_batch"),
+            ("config/device_batch_size", "train_device_batch"),
+            ("config/val_global_batch_size", "validation_batch"),
+            ("config/val_device_batch_size", "validation_device_batch"),
+        ):
+            value = metrics.get(key)
+            if value is not None:
+                fields.append(f"{label}={value}")
+        self._write("run", fields)
+
+    def _should_log_train(self, step: int) -> bool:
+        if step in {1, self.total_steps}:
+            return True
+        if self._resume_step is not None and step == self._resume_step + 1:
+            return True
+        return self.train_frequency is not None and step % self.train_frequency == 0
+
+    def _log_train(self, step: int, metrics: dict[str, object]) -> None:
+        if not self._should_log_train(step):
+            return
+        fields = [f"step={step}/{self.total_steps}"]
+        for key, label, format_spec in (
+            ("train/total_loss", "loss", ".6e"),
+            ("train/lr", "lr", ".3e"),
+            ("runtime/train_step_seconds", "time", ".3f"),
+            ("runtime/train_paths_per_sec", "paths_per_s", ".1f"),
+        ):
+            value = self._finite_number(metrics, key)
+            if value is not None:
+                suffix = "s" if key == "runtime/train_step_seconds" else ""
+                fields.append(f"{label}={value:{format_spec}}{suffix}")
+        self._write("train", fields)
+
+    def _log_validation(self, step: int, metrics: dict[str, object]) -> None:
+        kind = metrics.get("runtime/validation_kind", "validation")
+        event = f"validation:{kind}" if isinstance(kind, str) else "validation"
+        fields = [f"step={step}/{self.total_steps}"]
+        for key, label in (
+            ("val/total_loss", "loss"),
+            ("val/RelRMSE_u", "rel_rmse_u"),
+            ("val/RelRMSE_grad", "rel_rmse_grad"),
+            ("val/RelRMSE_hessian_diag", "rel_rmse_hessian_diag"),
+            ("val/RelRMSE_hessian_full", "rel_rmse_hessian_full"),
+        ):
+            value = self._finite_number(metrics, key)
+            if value is not None:
+                fields.append(f"{label}={value:.6e}")
+        self._write(event, fields)
+
+    def log(self, step: int, metrics: dict[str, object]) -> None:
+        event = metrics.get("event")
+        if event == "run_start":
+            self._log_run_start(metrics)
+        elif event == "resume":
+            self._resume_step = step
+            checkpoint = metrics.get("runtime/parent_checkpoint")
+            fields = [f"step={step}/{self.total_steps}"]
+            if isinstance(checkpoint, str):
+                fields.append(f"checkpoint={os.path.basename(checkpoint)}")
+            self._write("resume", fields)
+        elif event == "lr_change":
+            before = self._finite_number(metrics, "train/lr_before")
+            after = self._finite_number(metrics, "train/lr_after")
+            fields = [f"step={step}/{self.total_steps}"]
+            if before is not None and after is not None:
+                fields.append(f"lr={before:.3e}->{after:.3e}")
+            self._write("lr", fields)
+        elif event == "train":
+            self._log_train(step, metrics)
+        elif event == "validation":
+            self._log_validation(step, metrics)
 
 
 def runtime_log_fields(
@@ -102,4 +227,4 @@ def runtime_log_fields(
     return fields
 
 
-__all__ = ["ListLogger", "MetricLogger", "runtime_log_fields"]
+__all__ = ["ConsoleLogger", "ListLogger", "MetricLogger", "runtime_log_fields"]

@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_ROOT = REPO_ROOT / "src"
@@ -22,8 +24,57 @@ from d2srm.pde.custom_pde import (
     build_custom_problem,
     save_problem_spec,
 )
-from d2srm.trainer.config import load_global_config, resolve_device, resolve_dtype
+from d2srm.trainer.config import (
+    SolverConfig,
+    load_global_config,
+    resolve_device,
+    resolve_dtype,
+)
+from d2srm.trainer.logging import ConsoleLogger
 from d2srm.trainer.run_spec import RunSpec
+
+
+@dataclass(frozen=True)
+class _WorkloadPreset:
+    model_mode: Literal["time_layers", "space_time"]
+    space_time_ansatz: Literal["plain", "hard_terminal"]
+    terminal_mode: Literal["exact_terminal", "network_terminal"]
+    lambda_E: float
+    lambda_G: float
+    initial_layer_mode: Literal["fixed_jet", "network"] | None = None
+
+
+_WORKLOAD_PRESETS = {
+    "tl_exact": _WorkloadPreset(
+        model_mode="time_layers",
+        space_time_ansatz="plain",
+        terminal_mode="exact_terminal",
+        lambda_E=0.0,
+        lambda_G=0.0,
+        initial_layer_mode="fixed_jet",
+    ),
+    "st_plain_exact": _WorkloadPreset(
+        model_mode="space_time",
+        space_time_ansatz="plain",
+        terminal_mode="exact_terminal",
+        lambda_E=0.0,
+        lambda_G=0.0,
+    ),
+    "st_network": _WorkloadPreset(
+        model_mode="space_time",
+        space_time_ansatz="plain",
+        terminal_mode="network_terminal",
+        lambda_E=1.0,
+        lambda_G=1.0,
+    ),
+    "st_hard": _WorkloadPreset(
+        model_mode="space_time",
+        space_time_ansatz="hard_terminal",
+        terminal_mode="exact_terminal",
+        lambda_E=0.0,
+        lambda_G=0.0,
+    ),
+}
 
 
 def _positive_int(value: str) -> int:
@@ -41,76 +92,140 @@ def _nonnegative_int(value: str) -> int:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            "Omitted solver options retain configs/default.yaml values; omitted "
+            "PDE options retain CustomPDESpec values; omitted run options retain "
+            "RunSpec values. A workload atomically overrides its model and loss "
+            "settings before explicit solver options are applied."
+        ),
+    )
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--dimension", type=_positive_int, default=2)
-    parser.add_argument("--terminal-time", type=float, default=1.0)
+    parser.add_argument(
+        "--workload",
+        choices=tuple(_WORKLOAD_PRESETS),
+        help="select a paper-style model and terminal-treatment preset",
+    )
+    parser.add_argument("--dimension", type=_positive_int)
+    parser.add_argument("--terminal-time", type=float)
     parser.add_argument(
         "--x0",
         type=float,
         nargs="+",
-        help="initial state components (default: d zeros)",
+        help="override initial state components (dimension-only overrides use d zeros)",
     )
-    parser.add_argument("--trace-abs-coefficient", type=float, default=0.1)
-    parser.add_argument("--phase-offset", type=float, default=0.25)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--dtype", choices=("float32", "float64"), default="float64")
-    parser.add_argument("--grid-steps", type=_positive_int, default=20)
-    parser.add_argument("--train-steps", type=_nonnegative_int, default=200)
-    parser.add_argument("--global-batch-size", type=_positive_int, default=64)
-    parser.add_argument("--device-batch-size", type=_positive_int, default=16)
-    parser.add_argument("--validation-paths", type=_positive_int, default=256)
-    parser.add_argument("--validation-device-batch-size", type=_positive_int, default=64)
-    parser.add_argument("--validation-frequency", type=_nonnegative_int, default=20)
-    parser.add_argument("--checkpoint-frequency", type=_positive_int, default=20)
-    parser.add_argument("--hidden-layers", type=_positive_int, default=3)
-    parser.add_argument("--width", type=_positive_int, default=64)
-    parser.add_argument("--learning-rate", type=float, default=1e-3)
-    parser.add_argument("--model-seed", type=_nonnegative_int, default=20260711)
+    parser.add_argument("--trace-abs-coefficient", type=float)
+    parser.add_argument("--phase-offset", type=float)
+    parser.add_argument("--device", choices=("cpu", "cuda"))
+    parser.add_argument("--dtype", choices=("float32", "float64"))
+    parser.add_argument("--grid-steps", type=_positive_int)
+    parser.add_argument("--train-steps", type=_nonnegative_int)
+    parser.add_argument("--global-batch-size", type=_positive_int)
+    parser.add_argument("--device-batch-size", type=_positive_int)
+    parser.add_argument("--validation-paths", type=_positive_int)
+    parser.add_argument("--validation-device-batch-size", type=_positive_int)
+    parser.add_argument("--validation-frequency", type=_nonnegative_int)
+    parser.add_argument("--checkpoint-frequency", type=_positive_int)
+    parser.add_argument("--hidden-layers", type=_positive_int)
+    parser.add_argument("--width", type=_positive_int)
+    parser.add_argument("--learning-rate", type=float)
+    parser.add_argument("--model-seed", type=_nonnegative_int)
     return parser
+
+
+def _problem_spec(args: argparse.Namespace) -> CustomPDESpec:
+    defaults = CustomPDESpec()
+    dimension = defaults.d if args.dimension is None else args.dimension
+    if args.x0 is not None:
+        x0 = tuple(args.x0)
+    elif dimension == defaults.d:
+        x0 = defaults.x0
+    else:
+        x0 = (0.0,) * dimension
+    return CustomPDESpec(
+        d=dimension,
+        T=defaults.T if args.terminal_time is None else args.terminal_time,
+        x0=x0,
+        trace_abs_coefficient=(
+            defaults.trace_abs_coefficient
+            if args.trace_abs_coefficient is None
+            else args.trace_abs_coefficient
+        ),
+        phase_offset=(
+            defaults.phase_offset
+            if args.phase_offset is None
+            else args.phase_offset
+        ),
+    )
+
+
+def _solver_config(args: argparse.Namespace) -> SolverConfig:
+    cfg = load_global_config(REPO_ROOT / "configs" / "default.yaml")
+    if args.workload is not None:
+        preset = _WORKLOAD_PRESETS[args.workload]
+        cfg.model.mode = preset.model_mode
+        cfg.model.space_time_ansatz = preset.space_time_ansatz
+        if preset.initial_layer_mode is not None:
+            cfg.model.initial_layer_mode = preset.initial_layer_mode
+        cfg.loss.terminal_mode = preset.terminal_mode
+        cfg.loss.lambda_E = preset.lambda_E
+        cfg.loss.lambda_G = preset.lambda_G
+    overrides = (
+        (cfg.runtime, "device", args.device),
+        (cfg.runtime, "dtype", args.dtype),
+        (cfg.grid, "N", args.grid_steps),
+        (cfg.sampler, "global_batch_size", args.global_batch_size),
+        (cfg.sampler, "device_batch_size", args.device_batch_size),
+        (cfg.sampler, "val_global_batch_size", args.validation_paths),
+        (
+            cfg.sampler,
+            "val_device_batch_size",
+            args.validation_device_batch_size,
+        ),
+        (cfg.validation, "frequency", args.validation_frequency),
+        (cfg.model, "hidden_layers", args.hidden_layers),
+        (cfg.model, "width", args.width),
+        (cfg.train, "steps", args.train_steps),
+        (cfg.train, "lr", args.learning_rate),
+    )
+    for target, field, value in overrides:
+        if value is not None:
+            setattr(target, field, value)
+    return cfg
+
+
+def _run_spec(args: argparse.Namespace, output: Path) -> RunSpec:
+    overrides: dict[str, object] = {"output_dir": str(output)}
+    if args.checkpoint_frequency is not None:
+        overrides["checkpoint_frequency"] = args.checkpoint_frequency
+    if args.model_seed is not None:
+        overrides["model_init_seed"] = args.model_seed
+    return RunSpec(**overrides)
 
 
 def solve(args: argparse.Namespace) -> tuple[Path, dict[str, object]]:
     output = args.output.expanduser().resolve()
-    x0 = tuple(args.x0) if args.x0 is not None else (0.0,) * args.dimension
-    spec = CustomPDESpec(
-        d=args.dimension,
-        T=args.terminal_time,
-        x0=x0,
-        trace_abs_coefficient=args.trace_abs_coefficient,
-        phase_offset=args.phase_offset,
-    )
-
-    cfg = load_global_config(REPO_ROOT / "configs" / "default.yaml")
-    cfg.runtime.device = args.device
-    cfg.runtime.dtype = args.dtype
-    cfg.runtime.log_peak_memory = args.device == "cuda"
-    cfg.grid.N = args.grid_steps
-    cfg.sampler.global_batch_size = args.global_batch_size
-    cfg.sampler.device_batch_size = args.device_batch_size
-    cfg.sampler.val_global_batch_size = args.validation_paths
-    cfg.sampler.val_device_batch_size = args.validation_device_batch_size
-    cfg.model.mode = "space_time"
-    cfg.model.space_time_ansatz = "hard_terminal"
-    cfg.model.hidden_layers = args.hidden_layers
-    cfg.model.width = args.width
-    cfg.train.steps = args.train_steps
-    cfg.train.lr = args.learning_rate
-    cfg.train.lr_schedule = []
-    cfg.validation.frequency = args.validation_frequency
+    spec = _problem_spec(args)
+    cfg = _solver_config(args)
 
     device = resolve_device(cfg.runtime)
     dtype = resolve_dtype(cfg.runtime)
     pde, oracle = build_custom_problem(spec, device=device, dtype=dtype)
-    run_spec = RunSpec(
-        output_dir=str(output),
-        checkpoint_frequency=args.checkpoint_frequency,
-        model_init_seed=args.model_seed,
+    run_spec = _run_spec(args, output)
+    train_frequency = (
+        cfg.validation.frequency
+        if cfg.validation.frequency > 0
+        else run_spec.checkpoint_frequency
     )
     model, _ = run_training(
         cfg,
         pde=pde,
         oracle=oracle,
+        logger=ConsoleLogger(
+            total_steps=cfg.train.steps,
+            train_frequency=train_frequency,
+        ),
         run_spec=run_spec,
     )
     spec_path = save_problem_spec(spec, output / "problem_spec.json")

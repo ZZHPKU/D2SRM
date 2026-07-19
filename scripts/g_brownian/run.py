@@ -42,6 +42,7 @@ from d2srm.evaluator.held_out_test import (
 )
 from d2srm.evaluator.path_bank import generate_union_grid_path_banks, sha256_file
 from d2srm.trainer.executor import execute_training_run
+from d2srm.trainer.logging import ConsoleLogger
 from d2srm.trainer.resume import portable_config_mapping
 from d2srm.trainer.run_spec import RunSpec, run_spec_from_mapping
 
@@ -778,7 +779,20 @@ def run_suite(
             )
             action = "resuming training" if parent_checkpoint is not None else "training"
             print(f"[{workload_id}] {action}", flush=True)
-            execute_training_run(cfg, run_spec)
+            train_frequency = (
+                cfg.validation.frequency
+                if cfg.validation.frequency > 0
+                else run_spec.checkpoint_frequency
+            )
+            execute_training_run(
+                cfg,
+                run_spec,
+                logger=ConsoleLogger(
+                    total_steps=cfg.train.steps,
+                    train_frequency=train_frequency,
+                    prefix=workload_id,
+                ),
+            )
 
         candidate_count = (cfg.train.steps + checkpoint_frequency - 1) // checkpoint_frequency
         selection_dir = directory / "selection"

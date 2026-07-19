@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure one candidate device batch and report a simple linear extrapolation."""
+"""Measure CUDA memory for one explicitly executed device-batch candidate."""
 
 from __future__ import annotations
 
@@ -35,10 +35,6 @@ def _peak(metrics: Mapping[str, object], name: str) -> int:
     return int(value)
 
 
-def _linear_projection(peak: int, measured_batch: int, target_batch: int) -> int:
-    return round(peak * target_batch / measured_batch)
-
-
 def _workload(manifest: Mapping[str, object], workload_id: str) -> Mapping[str, object]:
     matches = [
         entry for entry in manifest["workloads"] if entry["id"] == workload_id
@@ -66,7 +62,6 @@ def estimate(
     workload_id: str,
     device_batch_size: int,
     validation_device_batch_size: int | None,
-    target_device_batch_size: int | None,
 ) -> dict[str, object]:
     root, manifest = load_suite(suite)
     selected_workload = _workload(manifest, workload_id)
@@ -93,13 +88,6 @@ def estimate(
         raise ValueError("device_batch_size exceeds the training global batch")
     if val_batch > cfg.sampler.val_global_batch_size:
         raise ValueError("validation_device_batch_size exceeds the validation global batch")
-    if target_device_batch_size is not None:
-        _positive_batch(target_device_batch_size, name="target_device_batch_size")
-        if target_device_batch_size > min(
-            cfg.sampler.global_batch_size,
-            cfg.sampler.val_global_batch_size,
-        ):
-            raise ValueError("target_device_batch_size exceeds a measured global batch")
     if cfg.runtime.device != "cuda":
         raise ValueError("memory estimation is intended for a CUDA configuration")
     _require_cuda()
@@ -160,25 +148,11 @@ def estimate(
             "seconds": validation["runtime/validation_seconds"],
         },
         "warning": (
-            "The projection is proportional scaling of one measurement. Fixed CUDA, "
-            "model, optimizer, and workspace costs make it approximate; measure the "
-            "chosen batch on the target machine before a long run."
+            "This report measures one candidate; it does not identify the maximum "
+            "safe device batch. Measure every chosen candidate on the target machine "
+            "before a long run."
         ),
     }
-    if target_device_batch_size is not None:
-        result["linear_projection"] = {
-            "target_device_batch_size": target_device_batch_size,
-            "train_peak_allocated_bytes": _linear_projection(
-                result["train"]["measured_peak_allocated_bytes"],
-                device_batch_size,
-                target_device_batch_size,
-            ),
-            "validation_peak_allocated_bytes": _linear_projection(
-                result["validation"]["measured_peak_allocated_bytes"],
-                val_batch,
-                target_device_batch_size,
-            ),
-        }
     return result
 
 
@@ -187,7 +161,6 @@ def estimate_full_hessian(
     suite: Path,
     workload_id: str,
     device_batch_size: int,
-    target_device_batch_size: int | None,
 ) -> dict[str, object]:
     root, manifest = load_suite(suite)
     selected_workload = _workload(manifest, workload_id)
@@ -198,10 +171,6 @@ def estimate_full_hessian(
     test_paths = int(manifest["evaluation"]["test_global_batch_size"])
     if device_batch_size > test_paths:
         raise ValueError("device_batch_size exceeds the frozen test path bank")
-    if target_device_batch_size is not None:
-        _positive_batch(target_device_batch_size, name="target_device_batch_size")
-        if target_device_batch_size > test_paths:
-            raise ValueError("target_device_batch_size exceeds the frozen test path bank")
     _require_cuda()
     config = selected_workload["config"]
     N = str(config["grid"]["N"])
@@ -252,15 +221,6 @@ def estimate_full_hessian(
             "the chosen batch on the target machine before the complete test."
         ),
     }
-    if target_device_batch_size is not None:
-        result["linear_projection"] = {
-            "target_device_batch_size": target_device_batch_size,
-            "full_hessian_peak_allocated_bytes": _linear_projection(
-                peak,
-                device_batch_size,
-                target_device_batch_size,
-            ),
-        }
     return result
 
 
@@ -275,7 +235,6 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--device-batch-size", required=True, type=int)
     parser.add_argument("--validation-device-batch-size", type=int)
-    parser.add_argument("--target-device-batch-size", type=int)
     parser.add_argument("--output", type=Path)
     return parser
 
@@ -287,7 +246,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             suite=args.suite,
             workload_id=args.workload,
             device_batch_size=args.device_batch_size,
-            target_device_batch_size=args.target_device_batch_size,
         )
     else:
         result = estimate(
@@ -295,7 +253,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             workload_id=args.workload,
             device_batch_size=args.device_batch_size,
             validation_device_batch_size=args.validation_device_batch_size,
-            target_device_batch_size=args.target_device_batch_size,
         )
     text = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if args.output is not None:
