@@ -13,7 +13,7 @@ The included problem is
 ```math
 \partial_t u
 + \frac12 \Delta u
-+ \alpha\left|\operatorname{tr}(D_x^2u)\right|
++ \alpha\left|\mathrm{tr}(D_x^2u)\right|
 - s(t,x)
 =0,
 ```
